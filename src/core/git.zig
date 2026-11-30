@@ -549,6 +549,87 @@ fn classify(x: u8, y: u8) Stage {
     return .unstaged;
 }
 
+/// Lines added and removed, summed over files.
+pub const Counts = struct {
+    added: u64 = 0,
+    removed: u64 = 0,
+};
+
+/// The tracked change divided at the index.
+///
+/// The two do not have to add up to the diff against the base: a line staged
+/// and then deleted again is one added on the left, one removed on the right,
+/// and nothing at all in the whole.
+pub const Split = struct {
+    /// Base to index.
+    staged: Counts = .{},
+    /// Index to working tree. Untracked files are on neither side.
+    unstaged: Counts = .{},
+};
+
+/// Two `--numstat` runs, so git never emits a hunk for either.
+///
+/// Only a partly staged file needs this: a file wholly on one side of the
+/// index has the same counts there as it has against the base.
+pub fn indexSplit(
+    gpa: Allocator,
+    io: std.Io,
+    repo: ?[]const u8,
+    ignore: []const []const u8,
+    base: []const u8,
+) Error!Split {
+    const staged = numstat(gpa, io, repo, &.{ "--cached", base }, ignore) catch |err| switch (err) {
+        // No commit yet: `--cached` alone compares the index with the empty tree.
+        error.GitFailed => if (std.mem.eql(u8, base, "HEAD"))
+            try numstat(gpa, io, repo, &.{"--cached"}, ignore)
+        else
+            return err,
+        else => return err,
+    };
+    return .{ .staged = staged, .unstaged = try numstat(gpa, io, repo, &.{}, ignore) };
+}
+
+fn numstat(
+    gpa: Allocator,
+    io: std.Io,
+    repo: ?[]const u8,
+    sides: []const []const u8,
+    ignore: []const []const u8,
+) Error!Counts {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    try proc.gitArgv(arena, &argv, repo);
+    try argv.append(arena, "diff");
+    try argv.appendSlice(arena, sides);
+    try argv.appendSlice(arena, &.{ "--numstat", "--no-ext-diff", "--find-renames" });
+    if (ignore.len > 0) {
+        try argv.appendSlice(arena, &.{ "--", "." });
+        for (ignore) |pat| try argv.append(arena, try excludeSpec(arena, pat));
+    }
+
+    const out = try proc.run(arena, io, argv.items, max_diff_bytes);
+    if (out.exit_code != 0) return error.GitFailed;
+    return sumNumstat(out.stdout);
+}
+
+/// `added<TAB>removed<TAB>path` per line. A binary file says `-` for both and
+/// counts as nothing, the way its row in the table does.
+fn sumNumstat(text: []const u8) Counts {
+    var out: Counts = .{};
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        var it = std.mem.splitScalar(u8, line, '\t');
+        const a = it.next() orelse continue;
+        const r = it.next() orelse continue;
+        out.added += std.fmt.parseInt(u32, a, 10) catch 0;
+        out.removed += std.fmt.parseInt(u32, r, 10) catch 0;
+    }
+    return out;
+}
+
 fn collectPaths(
     gpa: Allocator,
     io: std.Io,
@@ -974,4 +1055,10 @@ test "the branch comes out of the status header, whatever shape git gave it" {
     // A file line is not a branch line, so nothing here can be mistaken
     // for one, or the other way round.
     try std.testing.expectEqualStrings("", parseBranch(" M src/ui/app.zig"));
+}
+
+test "numstat lines sum, and a binary file adds nothing" {
+    const got = sumNumstat("12\t4\tsrc/a.zig\n-\t-\tlogo.png\n3\t0\tsrc/{b => c}.zig\n");
+    try testing.expectEqual(@as(u64, 15), got.added);
+    try testing.expectEqual(@as(u64, 4), got.removed);
 }

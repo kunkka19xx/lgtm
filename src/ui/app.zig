@@ -2479,7 +2479,9 @@ pub const Fixture = struct {
     pub fn build(gpa: Allocator, deleted_at: ?usize) !*Fixture {
         const self = try gpa.create(Fixture);
         self.* = .{
-            .threaded = .init(gpa, .{}),
+            // With the real PATH: without it a child is looked for in /bin and
+            // /usr/bin only, and git is in neither on NixOS.
+            .threaded = .init(gpa, .{ .environ = std.testing.environ }),
             .queue = undefined,
             .app = undefined,
             .files = try gpa.alloc(diff.FileDiff, 2),

@@ -93,6 +93,9 @@ pub const Options = struct {
     /// Group files by directory. Off for a pipe, where a row has to carry its
     /// whole path for `grep` to find it.
     tree: bool = false,
+    /// The tracked counts divided at the index. Only asked for when a partly
+    /// staged file is in the table; every other row is wholly on one side.
+    split: ?git.Split = null,
 };
 
 /// Diffs, stats and prints. The whole of the subcommand.
@@ -126,13 +129,19 @@ pub fn run(gpa: Allocator, io: std.Io, w: *std.Io.Writer, opts_in: Options) Erro
     var st: ?git.Stages = if (opts.target == null) (git.stages(gpa, io, null) catch null) else null;
     defer if (st) |*x| x.deinit();
 
-    try draw(arena, w, try collect(
+    const rows = try collect(
         arena,
         io,
         parsed.diff.files,
         opts.target == null,
         if (st) |*x| x else null,
-    ), opts);
+    );
+    // A failure costs the key its numbers, not the table.
+    for (rows) |r| if (r.stage == .both) {
+        opts.split = git.indexSplit(gpa, io, null, opts.ignore, opts.base) catch null;
+        break;
+    };
+    try draw(arena, w, rows, opts);
 }
 
 /// The rows behind a parsed diff. Split from `draw` so the table can be tested
@@ -276,39 +285,72 @@ pub fn draw(arena: Allocator, w: *std.Io.Writer, rows: []const Row, opts: Option
     try paint(w, opts, t.dim, try scope(arena, opts));
     try w.writeByte('\n');
 
-    try key(w, rows, opts);
+    try key(arena, w, rows, opts);
     try w.writeByte('\n');
 }
 
 /// What the stage marks mean, under the totals, listing only the ones the
-/// table actually used.
+/// table actually used - and how many lines sit on each side of the index,
+/// which is the one thing a mark per file cannot add up to.
 ///
 /// Silent for a tree where nothing is staged. Every row then carries the same
 /// mark, and a key explaining a column that says the same thing all the way
 /// down is the kind of permanent furniture that stops being read. It appears
 /// as soon as the index has anything to say, which is the moment the marks
 /// start differing and the moment the reader needs them.
-fn key(w: *std.Io.Writer, rows: []const Row, opts: Options) Error!void {
+fn key(arena: Allocator, w: *std.Io.Writer, rows: []const Row, opts: Options) Error!void {
     if (!marked(opts)) return;
 
     var seen: [4]bool = @splat(false);
-    for (rows) |r| seen[@intFromEnum(r.stage)] = true;
-    if (!seen[@intFromEnum(git.Stage.staged)] and
-        !seen[@intFromEnum(git.Stage.both)] and
-        !seen[@intFromEnum(git.Stage.untracked)]) return;
+    var sums: [4]git.Counts = @splat(.{});
+    for (rows) |r| {
+        const i = @intFromEnum(r.stage);
+        seen[i] = true;
+        sums[i].added += r.added;
+        sums[i].removed += r.removed;
+    }
+    const staged = @intFromEnum(git.Stage.staged);
+    const unstaged = @intFromEnum(git.Stage.unstaged);
+    const both = @intFromEnum(git.Stage.both);
+    if (!seen[staged] and !seen[both] and !seen[@intFromEnum(git.Stage.untracked)]) return;
 
+    // A partly staged file belongs to both sums, in a proportion only git
+    // knows. Without its answer the sides go unnumbered rather than wrong.
+    var counted = true;
+    if (seen[both]) {
+        if (opts.split) |s| {
+            sums[staged] = s.staged;
+            sums[unstaged] = s.unstaged;
+            seen[staged] = true;
+            seen[unstaged] = true;
+        } else counted = false;
+    }
+
+    const t = opts.theme;
     try w.splatByteAll(' ', headOf(opts));
     var first = true;
     for ([_]git.Stage{ .staged, .both, .unstaged, .untracked }) |st| {
-        if (!seen[@intFromEnum(st)]) continue;
+        const i = @intFromEnum(st);
+        if (!seen[i]) continue;
         if (!first) try w.splatByteAll(' ', gap + 1);
         first = false;
         // Untracked is marked by its letter, not by a fill, so the key shows
         // the letter - otherwise it names a glyph that is nowhere above it.
         const mark = if (st == .untracked) "?" else stageMark(st, opts.glyphs);
-        try paint(w, opts, stageStyle(opts.theme, st), mark);
+        try paint(w, opts, stageStyle(t, st), mark);
         try w.writeByte(' ');
-        try paint(w, opts, opts.theme.dim, word(st));
+        try paint(w, opts, t.dim, word(st));
+
+        if (st == .both or (!counted and st != .untracked)) continue;
+        try w.writeByte(' ');
+        try paint(w, opts, t.added_count, try std.fmt.allocPrint(arena, "+{d}", .{sums[i].added}));
+        // An untracked file is all additions.
+        if (st == .untracked) continue;
+        try w.writeByte(' ');
+        try paint(w, opts, t.removed_count, try std.fmt.allocPrint(arena, "{s}{d}", .{
+            opts.glyphs.del,
+            sums[i].removed,
+        }));
     }
     try w.writeByte('\n');
 }
@@ -819,11 +861,34 @@ test "the key lists only the marks the table used" {
         .{ .text = "b.zig", .status = .modified, .stage = .unstaged, .added = 1, .removed = 0 },
     };
     const out = try drawn(arena.allocator(), &buf, some, test_opts);
-    try testing.expect(std.mem.indexOf(u8, out, "* staged") != null);
-    try testing.expect(std.mem.indexOf(u8, out, ". unstaged") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "* staged +1 -0") != null);
+    try testing.expect(std.mem.indexOf(u8, out, ". unstaged +1 -0") != null);
     // Neither of these is on screen, so neither is explained.
     try testing.expect(std.mem.indexOf(u8, out, "o both") == null);
     try testing.expect(std.mem.indexOf(u8, out, "? untracked") == null);
+}
+
+test "a partly staged file is divided by git, or not numbered at all" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var buf: [4 << 10]u8 = undefined;
+
+    const rows: []const Row = &.{
+        .{ .text = "a.zig", .status = .modified, .stage = .both, .added = 9, .removed = 2 },
+        .{ .text = "new.zig", .status = .added, .stage = .untracked, .added = 4, .removed = 0 },
+    };
+    var opts = test_opts;
+    opts.split = .{ .staged = .{ .added = 6, .removed = 2 }, .unstaged = .{ .added = 5, .removed = 2 } };
+    const out = try drawn(arena.allocator(), &buf, rows, opts);
+    try testing.expect(std.mem.indexOf(
+        u8,
+        out,
+        "* staged +6 -2   o both   . unstaged +5 -2   ? untracked +4\n",
+    ) != null);
+
+    var buf2: [4 << 10]u8 = undefined;
+    const bare = try drawn(arena.allocator(), &buf2, rows, test_opts);
+    try testing.expect(std.mem.indexOf(u8, bare, "o both   ? untracked +4\n") != null);
 }
 
 test "a tree with nothing staged gets no key at all" {
