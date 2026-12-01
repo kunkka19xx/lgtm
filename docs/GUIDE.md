@@ -1048,8 +1048,9 @@ where nothing is staged is every row marked ○, which needs no explaining.
 
 The key is also where the lines are divided: how many are in the index, and how
 many are still outside it. A row's own counts stay the whole change against
-HEAD, the same numbers the review shows, and a partly staged file's lines go
-into both sums by the share git reports. The two sides need not add up to the
+the base (HEAD unless `--base` says otherwise), the same numbers the review
+shows, and a partly staged file's lines go into both sums by the share git
+reports. The two sides need not add up to the
 total: a line staged and then deleted again counts once on each side and not
 at all in the whole.
 
