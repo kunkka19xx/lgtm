@@ -567,36 +567,54 @@ pub const Split = struct {
     unstaged: Counts = .{},
 };
 
+/// The split in total and per path, keyed like `Stages`.
+pub const IndexSplit = struct {
+    total: Split = .{},
+    files: std.StringHashMapUnmanaged(Split) = .empty,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *IndexSplit) void {
+        self.arena.deinit();
+    }
+};
+
+const Side = std.meta.FieldEnum(Split);
+
 /// Two `--numstat` runs, so git never emits a hunk for either.
 ///
-/// Only a partly staged file needs this: a file wholly on one side of the
-/// index has the same counts there as it has against the base.
+/// Against HEAD only a partly staged file needs this: a file wholly on one
+/// side of the index has the same counts there as it has in the diff.
 pub fn indexSplit(
     gpa: Allocator,
     io: std.Io,
     repo: ?[]const u8,
     ignore: []const []const u8,
     base: []const u8,
-) Error!Split {
-    const staged = numstat(gpa, io, repo, &.{ "--cached", base }, ignore) catch |err| switch (err) {
+) Error!IndexSplit {
+    var out: IndexSplit = .{ .arena = .init(gpa) };
+    errdefer out.deinit();
+
+    numstat(&out, .staged, io, repo, &.{ "--cached", base }, ignore) catch |err| switch (err) {
         // No commit yet: `--cached` alone compares the index with the empty tree.
         error.GitFailed => if (std.mem.eql(u8, base, "HEAD"))
-            try numstat(gpa, io, repo, &.{"--cached"}, ignore)
+            try numstat(&out, .staged, io, repo, &.{"--cached"}, ignore)
         else
             return err,
         else => return err,
     };
-    return .{ .staged = staged, .unstaged = try numstat(gpa, io, repo, &.{}, ignore) };
+    try numstat(&out, .unstaged, io, repo, &.{}, ignore);
+    return out;
 }
 
 fn numstat(
-    gpa: Allocator,
+    out: *IndexSplit,
+    comptime side: Side,
     io: std.Io,
     repo: ?[]const u8,
     sides: []const []const u8,
     ignore: []const []const u8,
-) Error!Counts {
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+) Error!void {
+    var arena_state: std.heap.ArenaAllocator = .init(out.arena.child_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -604,30 +622,43 @@ fn numstat(
     try proc.gitArgv(arena, &argv, repo);
     try argv.append(arena, "diff");
     try argv.appendSlice(arena, sides);
-    try argv.appendSlice(arena, &.{ "--numstat", "--no-ext-diff", "--find-renames" });
+    try argv.appendSlice(arena, &.{ "--numstat", "-z", "--no-ext-diff", "--find-renames" });
     if (ignore.len > 0) {
         try argv.appendSlice(arena, &.{ "--", "." });
         for (ignore) |pat| try argv.append(arena, try excludeSpec(arena, pat));
     }
 
-    const out = try proc.run(arena, io, argv.items, max_diff_bytes);
-    if (out.exit_code != 0) return error.GitFailed;
-    return sumNumstat(out.stdout);
+    const res = try proc.run(arena, io, argv.items, max_diff_bytes);
+    if (res.exit_code != 0) return error.GitFailed;
+    try parseNumstat(out, side, res.stdout);
 }
 
-/// `added<TAB>removed<TAB>path` per line. A binary file says `-` for both and
-/// counts as nothing, the way its row in the table does.
-fn sumNumstat(text: []const u8) Counts {
-    var out: Counts = .{};
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |line| {
-        var it = std.mem.splitScalar(u8, line, '\t');
-        const a = it.next() orelse continue;
-        const r = it.next() orelse continue;
-        out.added += std.fmt.parseInt(u32, a, 10) catch 0;
-        out.removed += std.fmt.parseInt(u32, r, 10) catch 0;
+/// `added<TAB>removed<TAB>path` between NULs. A rename leaves the path empty
+/// and sends the old and new ones as the next two records. A binary file says
+/// `-` for both and counts as nothing, the way its row in the table does.
+fn parseNumstat(out: *IndexSplit, comptime side: Side, text: []const u8) Allocator.Error!void {
+    const arena = out.arena.allocator();
+    var it = std.mem.splitScalar(u8, text, 0);
+    while (it.next()) |rec| {
+        const t1 = std.mem.indexOfScalar(u8, rec, '\t') orelse continue;
+        const t2 = std.mem.indexOfScalarPos(u8, rec, t1 + 1, '\t') orelse continue;
+        var path = rec[t2 + 1 ..];
+        if (path.len == 0) {
+            _ = it.next();
+            path = it.next() orelse break;
+        }
+        const added = std.fmt.parseInt(u32, rec[0..t1], 10) catch 0;
+        const removed = std.fmt.parseInt(u32, rec[t1 + 1 .. t2], 10) catch 0;
+
+        const gop = try out.files.getOrPut(arena, path);
+        if (!gop.found_existing) {
+            gop.key_ptr.* = try arena.dupe(u8, path);
+            gop.value_ptr.* = .{};
+        }
+        @field(gop.value_ptr, @tagName(side)) = .{ .added = added, .removed = removed };
+        @field(out.total, @tagName(side)).added += added;
+        @field(out.total, @tagName(side)).removed += removed;
     }
-    return out;
 }
 
 fn collectPaths(
@@ -1057,8 +1088,15 @@ test "the branch comes out of the status header, whatever shape git gave it" {
     try std.testing.expectEqualStrings("", parseBranch(" M src/ui/app.zig"));
 }
 
-test "numstat lines sum, and a binary file adds nothing" {
-    const got = sumNumstat("12\t4\tsrc/a.zig\n-\t-\tlogo.png\n3\t0\tsrc/{b => c}.zig\n");
-    try testing.expectEqual(@as(u64, 15), got.added);
-    try testing.expectEqual(@as(u64, 4), got.removed);
+test "numstat is kept per path and summed, and a binary file adds nothing" {
+    var out: IndexSplit = .{ .arena = .init(testing.allocator) };
+    defer out.deinit();
+    try parseNumstat(&out, .staged, "12\t4\ta.zig\x00-\t-\tlogo.png\x003\t0\t\x00b.zig\x00c.zig\x00");
+    try parseNumstat(&out, .unstaged, "1\t2\ta.zig\x00");
+
+    try testing.expectEqual(Counts{ .added = 15, .removed = 4 }, out.total.staged);
+    try testing.expectEqual(Counts{ .added = 1, .removed = 2 }, out.files.get("a.zig").?.unstaged);
+    // A rename is keyed on where the file is now.
+    try testing.expectEqual(@as(u64, 3), out.files.get("c.zig").?.staged.added);
+    try testing.expect(out.files.get("b.zig") == null);
 }

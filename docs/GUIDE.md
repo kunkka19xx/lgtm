@@ -1054,6 +1054,11 @@ reports. The two sides need not add up to the
 total: a line staged and then deleted again counts once on each side and not
 at all in the whole.
 
+A partly staged row also shows its own two shares after its counts, each
+behind the mark of its side. A dim line over the table names the columns; a
+pipe does not get one. In a narrow pane the age goes first, then the shares,
+and a name wider than its column is cut to it.
+
 The marks are glyphs as well as colours, for the same reason the letters are,
 and `[ui] icons = "ascii"` spells them `* o .`. With `--target` or `--pr` the
 column goes entirely: two refs have no index between them.
@@ -1189,3 +1194,6 @@ Two differences worth knowing before you put it in your shell rc:
   the whole thing.
 
 `lgtm git <command>` always reaches the real one, whatever the alias says.
+
+
+tests

@@ -85,6 +85,9 @@ pub const entries: []const Entry = &.{
     .{ "against {s}", "对比 {s}" },
     .{ "against {s}, {d} ignored", "对比 {s}，忽略 {d} 项" },
     .{ "{s}..{s}, {d} ignored", "{s}..{s}，忽略 {d} 项" },
+    // The header over `lgtm status`.
+    .{ "total", "合计" },
+    .{ "changed", "修改" },
     // The stage key under `lgtm status`.
     .{ "staged", "已暂存" },
     .{ "both", "两者" },

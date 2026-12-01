@@ -70,6 +70,8 @@ pub const Row = struct {
     stage: git.Stage = .unstaged,
     added: u32,
     removed: u32,
+    /// A partly staged file's two shares. Null on every other row.
+    split: ?git.Split = null,
     /// Seconds since the epoch, or null when there is nothing on disk to ask.
     when: ?i64 = null,
 };
@@ -93,9 +95,12 @@ pub const Options = struct {
     /// Group files by directory. Off for a pipe, where a row has to carry its
     /// whole path for `grep` to find it.
     tree: bool = false,
-    /// The tracked counts divided at the index. Only asked for when a partly
-    /// staged file is in the table; every other row is wholly on one side.
+    /// A line naming the columns. Off for a pipe, where every line is a file.
+    header: bool = false,
+    /// The tracked counts divided at the index, when git answered.
     split: ?git.Split = null,
+    /// The rows cannot be summed by side: the key needs `split`.
+    divided: bool = false,
 };
 
 /// Diffs, stats and prints. The whole of the subcommand.
@@ -137,11 +142,32 @@ pub fn run(gpa: Allocator, io: std.Io, w: *std.Io.Writer, opts_in: Options) Erro
         if (st) |*x| x else null,
     );
     // A failure costs the key its numbers, not the table.
-    for (rows) |r| if (r.stage == .both) {
-        opts.split = git.indexSplit(gpa, io, null, opts.ignore, opts.base) catch null;
-        break;
+    if (st) |*x| if (divided(x, opts.base)) {
+        opts.divided = true;
+        if (git.indexSplit(gpa, io, null, opts.ignore, opts.base)) |got| {
+            var split = got;
+            defer split.deinit();
+            opts.split = split.total;
+            for (rows, parsed.diff.files) |*r, *f| {
+                if (r.stage == .both) r.split = split.files.get(f.path());
+            }
+        } else |_| {}
     };
     try draw(arena, w, rows, opts);
+}
+
+/// Whether a row's counts stop being its side's counts. Asked of the map, not
+/// the rows: a line staged and deleted again has no row. Against another base
+/// every row also counts what is already committed.
+fn divided(st: *const git.Stages, base: []const u8) bool {
+    const head = std.mem.eql(u8, base, "HEAD");
+    var it = st.map.valueIterator();
+    while (it.next()) |s| switch (s.*) {
+        .both => return true,
+        .staged, .untracked => if (!head) return true,
+        .unstaged => {},
+    };
+    return false;
 }
 
 /// The rows behind a parsed diff. Split from `draw` so the table can be tested
@@ -204,9 +230,11 @@ pub fn draw(arena: Allocator, w: *std.Io.Writer, rows: []const Row, opts: Option
     }
 
     const shown = if (opts.tree) try grouped(arena, rows, opts.glyphs) else rows;
-    const col = fitted(measure(shown, opts), opts.cols, head);
+    const col = fitted(measure(shown, opts), opts, head);
     var total_added: u64 = 0;
     var total_removed: u64 = 0;
+
+    if (opts.header) try heading(arena, w, opts, col, head);
 
     for (shown) |r| {
         total_added += r.added;
@@ -251,6 +279,15 @@ pub fn draw(arena: Allocator, w: *std.Io.Writer, rows: []const Row, opts: Option
         try w.splatByteAll(' ', col.removed - wrap.columns(removed, metrics));
         try paint(w, opts, if (r.removed == 0) t.dim else t.removed_count, removed);
 
+        if (r.split) |s| {
+            for (sides, [_]git.Counts{ s.staged, s.unstaged }, col.split) |stage, counts, widths| {
+                try w.splatByteAll(' ', gap);
+                try side(w, opts, stage, counts, widths);
+            }
+        } else if (col.age > 0 and r.when != null) {
+            try w.splatByteAll(' ', splitOf(col, opts.glyphs));
+        }
+
         if (col.age > 0) {
             var when: [age_max]u8 = undefined;
             // A row with no age ends at its counts, not at trailing spaces.
@@ -289,6 +326,29 @@ pub fn draw(arena: Allocator, w: *std.Io.Writer, rows: []const Row, opts: Option
     try w.writeByte('\n');
 }
 
+/// The column names, each cut to its column.
+fn heading(arena: Allocator, w: *std.Io.Writer, opts: Options, col: Widths, head: u16) Error!void {
+    const g = opts.glyphs;
+    const shares = splitOf(col, g) > 0;
+    const widths = [_]u16{
+        col.text,
+        col.added + gap + col.removed,
+        if (shares) sideWidth(.staged, col.split[0], g) else 0,
+        if (shares) sideWidth(.unstaged, col.split[1], g) else 0,
+        col.age,
+    };
+    var pad: u16 = head;
+    inline for (names, widths, 0..) |name, width, i| if (width > 0) {
+        const text = try path_mod.clip(arena, title(name), width, g.ellipsis, metrics);
+        const slack = width - wrap.columns(text, metrics);
+        // Counts are right-aligned, so their name is too.
+        try w.splatByteAll(' ', pad + if (i == 1) slack else 0);
+        try paint(w, opts, opts.theme.dim, text);
+        pad = gap + if (i == 1) 0 else slack;
+    };
+    try w.writeByte('\n');
+}
+
 /// What the stage marks mean, under the totals, listing only the ones the
 /// table actually used - and how many lines sit on each side of the index,
 /// which is the one thing a mark per file cannot add up to.
@@ -312,45 +372,54 @@ fn key(arena: Allocator, w: *std.Io.Writer, rows: []const Row, opts: Options) Er
     const staged = @intFromEnum(git.Stage.staged);
     const unstaged = @intFromEnum(git.Stage.unstaged);
     const both = @intFromEnum(git.Stage.both);
-    if (!seen[staged] and !seen[both] and !seen[@intFromEnum(git.Stage.untracked)]) return;
 
     // A partly staged file belongs to both sums, in a proportion only git
     // knows. Without its answer the sides go unnumbered rather than wrong.
     var counted = true;
-    if (seen[both]) {
-        if (opts.split) |s| {
-            sums[staged] = s.staged;
-            sums[unstaged] = s.unstaged;
-            seen[staged] = true;
-            seen[unstaged] = true;
-        } else counted = false;
-    }
+    if (opts.split) |s| {
+        sums[staged] = s.staged;
+        sums[unstaged] = s.unstaged;
+        // A side git counted is named even when no row carries its mark.
+        for ([_]usize{ staged, unstaged }) |i| {
+            seen[i] = seen[i] or seen[both] or sums[i].added + sums[i].removed > 0;
+        }
+    } else if (opts.divided or seen[both]) counted = false;
+    if (!seen[staged] and !seen[both] and !seen[@intFromEnum(git.Stage.untracked)]) return;
 
     const t = opts.theme;
-    try w.splatByteAll(' ', headOf(opts));
-    var first = true;
+    const head = headOf(opts);
+    var at: u16 = 0;
     for ([_]git.Stage{ .staged, .both, .unstaged, .untracked }) |st| {
         const i = @intFromEnum(st);
         if (!seen[i]) continue;
-        if (!first) try w.splatByteAll(' ', gap + 1);
-        first = false;
         // Untracked is marked by its letter, not by a fill, so the key shows
         // the letter - otherwise it names a glyph that is nowhere above it.
         const mark = if (st == .untracked) "?" else stageMark(st, opts.glyphs);
+        const numbered = st != .both and (counted or st == .untracked);
+        const added = if (numbered) try std.fmt.allocPrint(arena, " +{d}", .{sums[i].added}) else "";
+        // An untracked file is all additions.
+        const removed = if (numbered and st != .untracked)
+            try std.fmt.allocPrint(arena, " {s}{d}", .{ opts.glyphs.del, sums[i].removed })
+        else
+            "";
+
+        var width: u16 = gap + 1 + 1;
+        for ([_][]const u8{ mark, word(st), added, removed }) |part| width += wrap.columns(part, metrics);
+        // An entry that would cross the edge starts a line instead.
+        if (at == 0 or at + width > opts.cols orelse std.math.maxInt(u16)) {
+            if (at > 0) try w.writeByte('\n');
+            try w.splatByteAll(' ', head);
+            at = head + width - (gap + 1);
+        } else {
+            try w.splatByteAll(' ', gap + 1);
+            at += width;
+        }
+
         try paint(w, opts, stageStyle(t, st), mark);
         try w.writeByte(' ');
         try paint(w, opts, t.dim, word(st));
-
-        if (st == .both or (!counted and st != .untracked)) continue;
-        try w.writeByte(' ');
-        try paint(w, opts, t.added_count, try std.fmt.allocPrint(arena, "+{d}", .{sums[i].added}));
-        // An untracked file is all additions.
-        if (st == .untracked) continue;
-        try w.writeByte(' ');
-        try paint(w, opts, t.removed_count, try std.fmt.allocPrint(arena, "{s}{d}", .{
-            opts.glyphs.del,
-            sums[i].removed,
-        }));
+        try paint(w, opts, t.added_count, added);
+        try paint(w, opts, t.removed_count, removed);
     }
     try w.writeByte('\n');
 }
@@ -444,9 +513,24 @@ const Widths = struct {
     text: u16,
     added: u16,
     removed: u16,
+    /// Added and removed, for each of `sides`. Zero when no row is partly
+    /// staged; the column then does not exist.
+    split: [2][2]u16 = @splat(@splat(0)),
     /// Zero when no row has an age; the column then does not exist.
     age: u16,
 };
+
+const sides = [_]git.Stage{ .staged, .unstaged };
+const names = [_][]const u8{ "file", "total", "staged (column)", "unstaged (column)", "changed" };
+
+/// A column's name. A language may give the header a shorter word than the
+/// key under the table uses; one that does not gets the key's.
+fn title(comptime en: []const u8) []const u8 {
+    const tag = " (column)";
+    const base = comptime if (std.mem.endsWith(u8, en, tag)) en[0 .. en.len - tag.len] else en;
+    const short = i18n.t(en);
+    return if (short.ptr == en.ptr) i18n.t(base) else short;
+}
 
 /// Room for `+4294967295` with a three-byte minus in front of it.
 const count_max = 16;
@@ -461,29 +545,61 @@ fn measure(rows: []const Row, opts: Options) Widths {
         out.added = @max(out.added, wrap.columns(addedCell(&buf, r), metrics));
         out.removed = @max(out.removed, wrap.columns(removedCell(&buf, r, opts.glyphs), metrics));
         out.age = @max(out.age, wrap.columns(ageCell(&when, r, opts.now), metrics));
+        if (r.split) |s| for ([_]git.Counts{ s.staged, s.unstaged }, &out.split) |c, *sw| {
+            sw[0] = @max(sw[0], wrap.columns(signed(&buf, "+", c.added), metrics));
+            sw[1] = @max(sw[1], wrap.columns(signed(&buf, opts.glyphs.del, c.removed), metrics));
+        };
     }
     return out;
 }
 
+/// Makes every column at least as wide as its name.
+fn widen(out: *Widths, g: Glyphs) void {
+    out.text = @max(out.text, wrap.columns(title(names[0]), metrics));
+    out.added += wrap.columns(title(names[1]), metrics) -| (out.added + gap + out.removed);
+    if (splitOf(out.*, g) > 0) inline for (sides, names[2..4], &out.split) |stage, name, *sw| {
+        sw[0] += wrap.columns(title(name), metrics) -| sideWidth(stage, sw.*, g);
+    };
+    if (out.age > 0) out.age = @max(out.age, wrap.columns(title(names[4]), metrics));
+}
+
 /// The same widths, fitted to what stdout has. The path column is what gives:
 /// every other one is a number, already as short as it can be said.
-fn fitted(natural: Widths, cols: ?u16, head: u16) Widths {
+fn fitted(natural: Widths, opts: Options, head: u16) Widths {
     var out = natural;
-    const room = cols orelse return out;
+    const room = opts.cols orelse {
+        if (opts.header) widen(&out, opts.glyphs);
+        return out;
+    };
 
     // Unless shrinking it would leave no path to read. Then the age goes
     // instead: it is the widest of the trailing columns and the least of what
     // a row says.
-    if (out.age > 0 and room -| fixedOf(out, head) < min_text) out.age = 0;
+    if (out.age > 0 and room -| fixedOf(out, opts.glyphs, head) < min_text) out.age = 0;
+    // Then the shares: the key under the table still sums them.
+    if (room -| fixedOf(out, opts.glyphs, head) < min_text) out.split = @splat(@splat(0));
 
-    const budget = room -| fixedOf(out, head);
+    // The names widen their columns only where there is room for it.
+    if (opts.header) {
+        var wide = out;
+        widen(&wide, opts.glyphs);
+        if (fixedOf(wide, opts.glyphs, head) + wide.text <= room) return wide;
+    }
+
+    const budget = room -| fixedOf(out, opts.glyphs, head);
     if (budget < natural.text) out.text = @max(min_text, budget);
     return out;
 }
 
 /// What a row spends that is not the path, in the order it spends it.
-fn fixedOf(w: Widths, head: u16) u16 {
-    return head + gap + w.added + gap + w.removed + (if (w.age > 0) gap + w.age else 0);
+fn fixedOf(w: Widths, g: Glyphs, head: u16) u16 {
+    return head + gap + w.added + gap + w.removed + splitOf(w, g) + (if (w.age > 0) gap + w.age else 0);
+}
+
+/// The shares column and the gaps in front of its two halves, or zero.
+fn splitOf(w: Widths, g: Glyphs) u16 {
+    if (w.split[0][0] == 0) return 0;
+    return gap + sideWidth(.staged, w.split[0], g) + gap + sideWidth(.unstaged, w.split[1], g);
 }
 
 /// A letter as well as the colour, where the `F` list uses colour alone: this
@@ -541,14 +657,37 @@ fn stageStyle(t: Theme, stage: git.Stage) Style {
 /// would read as a file that did not change.
 fn addedCell(buf: []u8, r: Row) []const u8 {
     if (r.status == .binary) return "";
-    if (r.added == 0) return "0";
-    return std.fmt.bufPrint(buf, "+{d}", .{r.added}) catch "";
+    return signed(buf, "+", r.added);
 }
 
 fn removedCell(buf: []u8, r: Row, g: Glyphs) []const u8 {
     if (r.status == .binary) return "";
-    if (r.removed == 0) return "0";
-    return std.fmt.bufPrint(buf, "{s}{d}", .{ g.del, r.removed }) catch "";
+    return signed(buf, g.del, r.removed);
+}
+
+fn signed(buf: []u8, sign: []const u8, n: u64) []const u8 {
+    if (n == 0) return "0";
+    return std.fmt.bufPrint(buf, "{s}{d}", .{ sign, n }) catch "";
+}
+
+fn sideWidth(stage: git.Stage, w: [2]u16, g: Glyphs) u16 {
+    return wrap.columns(stageMark(stage, g), metrics) + 1 + w[0] + 1 + w[1];
+}
+
+/// One share of a partly staged row: the side's mark, then its two counts.
+fn side(w: *std.Io.Writer, opts: Options, stage: git.Stage, c: git.Counts, widths: [2]u16) !void {
+    const t = opts.theme;
+    try paint(w, opts, stageStyle(t, stage), stageMark(stage, opts.glyphs));
+    const cells = [_]struct { []const u8, u64, Style }{
+        .{ "+", c.added, t.added_count },
+        .{ opts.glyphs.del, c.removed, t.removed_count },
+    };
+    for (cells, widths) |cell, width| {
+        var buf: [count_max]u8 = undefined;
+        const text = signed(&buf, cell[0], cell[1]);
+        try w.splatByteAll(' ', 1 + width - wrap.columns(text, metrics));
+        try paint(w, opts, if (cell[1] == 0) t.dim else cell[2], text);
+    }
 }
 
 fn ageCell(buf: []u8, r: Row, now: i64) []const u8 {
@@ -889,6 +1028,62 @@ test "a partly staged file is divided by git, or not numbered at all" {
     var buf2: [4 << 10]u8 = undefined;
     const bare = try drawn(arena.allocator(), &buf2, rows, test_opts);
     try testing.expect(std.mem.indexOf(u8, bare, "o both   ? untracked +4\n") != null);
+}
+
+test "a partly staged row shows its shares, under a header naming the columns" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var buf: [4 << 10]u8 = undefined;
+    var opts = test_opts;
+    opts.header = true;
+    opts.split = .{ .staged = .{ .added = 10, .removed = 2 }, .unstaged = .{ .added = 2, .removed = 0 } };
+
+    const rows: []const Row = &.{
+        .{ .text = "src/ui/status.zig", .status = .modified, .stage = .both, .added = 12, .removed = 2, .split = opts.split },
+        .{ .text = "b.zig", .status = .modified, .stage = .staged, .added = 1, .removed = 0 },
+    };
+    var it = std.mem.tokenizeScalar(u8, try drawn(arena.allocator(), &buf, rows, opts), '\n');
+    try testing.expectEqualStrings("      file                 total  staged    unstaged", it.next().?);
+    try testing.expectEqualStrings(" o M  src/ui/status.zig  +12  -2  * +10 -2  .   +2 0", it.next().?);
+    try testing.expectEqualStrings(" * M  b.zig               +1   0", it.next().?);
+
+    // Too narrow for the names: they are cut, and the key breaks between entries.
+    opts.cols = 45;
+    var buf2: [4 << 10]u8 = undefined;
+    it = std.mem.tokenizeScalar(u8, try drawn(arena.allocator(), &buf2, rows[0..1], opts), '\n');
+    try testing.expectEqualStrings("      file            total  staged    uns...", it.next().?);
+    try testing.expectEqualStrings(" o M  stat...s.zig  +12  -2  * +10 -2  . +2 0", it.next().?);
+    _ = it.next();
+    try testing.expectEqualStrings("      * staged +10 -2   o both", it.next().?);
+    try testing.expectEqualStrings("      . unstaged +2 -0", it.next().?);
+}
+
+test "git's split is used even when no row is partly staged" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var buf: [4 << 10]u8 = undefined;
+
+    var st: git.Stages = .{ .arena = .init(testing.allocator) };
+    defer st.deinit();
+    try st.map.put(testing.allocator, "a.zig", .staged);
+    try testing.expect(!divided(&st, "HEAD"));
+    try testing.expect(divided(&st, "main"));
+    try st.map.put(testing.allocator, "gone.zig", .both);
+    try testing.expect(divided(&st, "HEAD"));
+
+    const rows: []const Row = &.{
+        .{ .text = "a.zig", .status = .modified, .stage = .staged, .added = 1, .removed = 0 },
+    };
+    var opts = test_opts;
+    opts.divided = true;
+    opts.split = .{ .staged = .{ .added = 2, .removed = 0 }, .unstaged = .{ .added = 0, .removed = 1 } };
+    const out = try drawn(arena.allocator(), &buf, rows, opts);
+    try testing.expect(std.mem.indexOf(u8, out, "* staged +2 -0   . unstaged +0 -1\n") != null);
+
+    opts.split = null;
+    var buf2: [4 << 10]u8 = undefined;
+    const bare = try drawn(arena.allocator(), &buf2, rows, opts);
+    try testing.expect(std.mem.indexOf(u8, bare, "* staged\n") != null);
 }
 
 test "a tree with nothing staged gets no key at all" {

@@ -429,6 +429,7 @@ pub fn main(init: std.process.Init) !void {
             .colour = term,
             .cols = if (term) tty.stdoutColumns() else null,
             .tree = term,
+            .header = term,
             .base = base orelse "HEAD",
             .target = target,
             .ignore = cfg.cfg.ignore,
