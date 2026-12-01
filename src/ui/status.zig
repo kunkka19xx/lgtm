@@ -279,7 +279,9 @@ pub fn draw(arena: Allocator, w: *std.Io.Writer, rows: []const Row, opts: Option
         try w.splatByteAll(' ', col.removed - wrap.columns(removed, metrics));
         try paint(w, opts, if (r.removed == 0) t.dim else t.removed_count, removed);
 
-        if (r.split) |s| {
+        // A pane too narrow for the shares has had their widths cleared.
+        if (r.split != null and splitOf(col, opts.glyphs) > 0) {
+            const s = r.split.?;
             for (sides, [_]git.Counts{ s.staged, s.unstaged }, col.split) |stage, counts, widths| {
                 try w.splatByteAll(' ', gap);
                 try side(w, opts, stage, counts, widths);
@@ -1056,6 +1058,13 @@ test "a partly staged row shows its shares, under a header naming the columns" {
     _ = it.next();
     try testing.expectEqualStrings("      * staged +10 -2   o both", it.next().?);
     try testing.expectEqualStrings("      . unstaged +2 -0", it.next().?);
+
+    // Narrower still, and the shares go rather than overflow.
+    opts.cols = 40;
+    var buf3: [4 << 10]u8 = undefined;
+    it = std.mem.tokenizeScalar(u8, try drawn(arena.allocator(), &buf3, rows[0..1], opts), '\n');
+    try testing.expectEqualStrings("      file                 total", it.next().?);
+    try testing.expectEqualStrings(" o M  src/ui/status.zig  +12  -2", it.next().?);
 }
 
 test "git's split is used even when no row is partly staged" {
