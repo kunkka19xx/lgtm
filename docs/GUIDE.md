@@ -1194,6 +1194,3 @@ Two differences worth knowing before you put it in your shell rc:
   the whole thing.
 
 `lgtm git <command>` always reaches the real one, whatever the alias says.
-
-
-tests
