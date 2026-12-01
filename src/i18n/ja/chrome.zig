@@ -85,6 +85,11 @@ pub const entries: []const Entry = &.{
     .{ "against {s}", "{s} との比較" },
     .{ "against {s}, {d} ignored", "{s} との比較、{d}件を除外" },
     .{ "{s}..{s}, {d} ignored", "{s}..{s}、{d}件を除外" },
+    // The header over `lgtm status`.
+    .{ "total", "合計" },
+    .{ "changed", "更新" },
+    .{ "staged (column)", "済" },
+    .{ "unstaged (column)", "未" },
     // The stage key under `lgtm status`.
     .{ "staged", "ステージ済み" },
     .{ "both", "両方" },

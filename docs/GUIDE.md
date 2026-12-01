@@ -21,7 +21,7 @@ same release and stops on a mismatch.
 
 ```sh
 scripts/install.sh --dry-run       # say what it would do, do nothing
-scripts/install.sh --version v0.1.0
+scripts/install.sh --version v0.1.5
 scripts/install.sh --dir /opt/bin
 scripts/install.sh --uninstall
 ```
@@ -470,8 +470,9 @@ you land on the thing rather than near it.
 Detected by content, not by path, so it works for languages that keep tests in
 the source file. Two of the three signals are near-certain and lead; "fewer
 assertions" follows behind, because a refactor that merges two checks into one
-looks the same. Zig, Go, Python, JavaScript, TypeScript, Rust and Swift are
-described; anything else stays silent rather than guessing.
+looks the same. Zig, Go, Rust, C, C++, C#, Java, Lua, Python, Swift,
+JavaScript and TypeScript are described; anything else stays silent rather than
+guessing.
 
 Every list draws a panel beside what you are on - the file list shows the head
 of that file's diff, the comment list the remark as you wrote it, the pane
@@ -1030,7 +1031,7 @@ last written.
    ?  notes.txt                        +4    0  1m ago
 
       6 files  +229  −106  against HEAD
-      ● staged   ◐ both   ○ unstaged   ? untracked
+      ● staged +11 −106   ◐ both   ○ unstaged +214 −0   ? untracked +4
 ```
 
 `M A D R B` is modified, added, deleted, renamed, binary - a letter as well as
@@ -1044,6 +1045,19 @@ mark and takes a **?** instead of a letter - it is on neither side of the
 index, and showing it as `A` made it identical to a file deliberately staged
 for addition. The key only prints when the index has something to say: a tree
 where nothing is staged is every row marked ○, which needs no explaining.
+
+The key is also where the lines are divided: how many are in the index, and how
+many are still outside it. A row's own counts stay the whole change against
+the base (HEAD unless `--base` says otherwise), the same numbers the review
+shows, and a partly staged file's lines go into both sums by the share git
+reports. The two sides need not add up to the
+total: a line staged and then deleted again counts once on each side and not
+at all in the whole.
+
+A partly staged row also shows its own two shares after its counts, each
+behind the mark of its side. A dim line over the table names the columns; a
+pipe does not get one. In a narrow pane the age goes first, then the shares,
+and a name wider than its column is cut to it.
 
 The marks are glyphs as well as colours, for the same reason the letters are,
 and `[ui] icons = "ascii"` spells them `* o .`. With `--target` or `--pr` the
