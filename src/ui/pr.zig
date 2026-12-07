@@ -11,6 +11,8 @@ const i18n = @import("../i18n/i18n.zig");
 const App = @import("app.zig").App;
 const notes = @import("notes.zig");
 const finder_mod = @import("finder.zig");
+const keytext = @import("keytext.zig");
+const issues_mod = @import("issues.zig");
 const comments_mod = @import("../core/comments.zig");
 const diff_mod = @import("../core/diff.zig");
 const forge = @import("../core/forge.zig");
@@ -119,6 +121,10 @@ pub const Want = union(enum) {
     open: Open,
     /// `<Space>lp`. True takes in merged and closed ones.
     list: bool,
+    /// `<Space>li`. True takes in the closed ones.
+    issues: bool,
+    /// The selected row of either list, in the browser.
+    browse: u32,
     /// A row of the picker, copied out of the pick arena because that is reset
     /// the moment the list closes.
     pick: Pick,
@@ -140,6 +146,8 @@ pub const Want = union(enum) {
             else
                 i18n.t("opening this branch's request"),
             .list => i18n.t("listing pull requests"),
+            .issues => i18n.t("listing issues"),
+            .browse => |n| i18n.bufPrint(buf, "opening #{d} in the browser", .{n}) catch i18n.t("opening"),
             .pick => |p| i18n.bufPrint(buf, "opening #{d}", .{p.pr.number}) catch i18n.t("opening"),
             .post => |p| busyLine(buf, .post, p.number),
             .amend => |a| busyLine(buf, .amend, a.number),
@@ -265,6 +273,8 @@ pub const Fail = enum { failed, timed_out };
 pub const Got = union(enum) {
     opened: Opened,
     rows: []forge.Pr,
+    issues: []forge.Issue,
+    browsed: void,
     /// The request's remarks, read again once the post landed: its answer
     /// carries no comment ids, and a remark this checkout posted can only be
     /// edited later through the forge's copy of it. Empty when that read
@@ -300,6 +310,11 @@ pub fn fetch(f: forge.Forge, gpa: Allocator, arena: Allocator, io: std.Io, want:
         .open => |o| open(f, gpa, arena, io, f.resolve(gpa, arena, io, o.number) catch |e| return failure(e), o.login),
         .pick => |p| open(f, gpa, arena, io, f.refsOf(gpa, arena, io, p.pr.back()) catch |e| return failure(e), p.login),
         .list => |all| .{ .rows = f.list(gpa, arena, io, all) catch |e| return failure(e) },
+        .issues => |all| .{ .issues = f.issues(gpa, arena, io, all) catch |e| return failure(e) },
+        .browse => |n| {
+            f.browse(gpa, arena, io, n) catch |e| return failure(e);
+            return .browsed;
+        },
         .post => |p| {
             f.post(gpa, arena, io, p.repo, p.number, p.payload) catch |e| return failure(e);
             return .{ .posted = f.remarks(gpa, arena, io, p.repo, p.number) catch &.{} };
@@ -344,6 +359,11 @@ pub fn apply(app: *App, want: Want, got: Got) Allocator.Error!void {
                 app.notice.set("gh did not answer in time - no pull requests listed", .{})
             else
                 app.notice.set("could not list pull requests - is gh set up?", .{}),
+            .issues => if (why == .timed_out)
+                app.notice.set("gh did not answer in time - no issues listed", .{})
+            else
+                app.notice.set("could not list issues - is gh set up?", .{}),
+            .browse => |n| app.notice.set("could not open #{d} in the browser", .{n}),
             .post => |p| if (why == .timed_out)
                 app.notice.set("gh did not answer in time - nothing was posted to #{d}", .{p.number})
             else
@@ -408,6 +428,8 @@ pub fn apply(app: *App, want: Want, got: Got) Allocator.Error!void {
             app.notice.set("comment deleted on #{d}", .{d.number});
         },
         .opened => |o| enterPr(app, o),
+        .issues => |rows| try issues_mod.adopt(app, rows, want.issues),
+        .browsed => app.notice.set("#{d} is open in the browser", .{want.browse}),
         .rows => |rows| {
             if (rows.len == 0) {
                 if (want.list) app.notice.set("no pull requests", .{}) else app.notice.set("no open pull requests", .{});
@@ -418,24 +440,60 @@ pub fn apply(app: *App, want: Want, got: Got) Allocator.Error!void {
             app.pr.rows.clearRetainingCapacity();
             _ = app.pick_arena.reset(.retain_capacity);
             const into = app.pick_arena.allocator();
-            const kept = try into.alloc(forge.Pr, rows.len);
-            for (rows, kept) |src, *dst| dst.* = .{
-                .number = src.number,
-                .state = try into.dupe(u8, src.state),
-                .base_ref = try into.dupe(u8, src.base_ref),
-                .base_oid = try into.dupe(u8, src.base_oid),
-                .head_oid = try into.dupe(u8, src.head_oid),
-                .url = try into.dupe(u8, src.url),
-                .draft = src.draft,
-                .author = try into.dupe(u8, src.author),
-                .added = src.added,
-                .removed = src.removed,
-                .title = try into.dupe(u8, src.title),
-            };
-            try showPrs(app, into, kept, want.list);
+            try showPrs(app, into, try keepRows(forge.Pr, into, rows), want.list);
         },
     }
 }
+
+/// Rows with every string copied into `into`: the job's arena dies with it.
+pub fn keepRows(comptime T: type, into: Allocator, rows: []const T) Allocator.Error![]T {
+    const kept = try into.dupe(T, rows);
+    for (kept) |*row| {
+        inline for (@typeInfo(T).@"struct".fields) |f| {
+            if (f.type == []const u8) @field(row, f.name) = try into.dupe(u8, @field(row, f.name));
+        }
+    }
+    return kept;
+}
+
+/// The columns every forge list opens with: number, state, author. A column
+/// earns its width or it is not drawn. Every row open, or every row the same
+/// person's, and the word repeats down the list saying nothing.
+pub const Lead = struct {
+    mixed_state: bool = false,
+    mixed_author: bool = false,
+    w_num: usize = 0,
+    w_state: usize = 0,
+    w_author: usize = 0,
+    whos: [][]const u8,
+
+    pub fn of(app: *const App, arena: Allocator, rows: anytype) Allocator.Error!Lead {
+        var out: Lead = .{ .whos = try arena.alloc([]const u8, rows.len) };
+        for (rows, out.whos) |r, *who| {
+            out.mixed_state = out.mixed_state or !std.mem.eql(u8, r.status(), rows[0].status());
+            out.mixed_author = out.mixed_author or !std.mem.eql(u8, r.author, rows[0].author);
+            who.* = try shortAuthor(arena, r.author, app.glyphs.ellipsis);
+            out.w_num = @max(out.w_num, digits(r.number));
+            out.w_state = @max(out.w_state, wrap_mod.columns(i18n.word(r.status()), .{ .method = .unicode }));
+            out.w_author = @max(out.w_author, wrap_mod.columns(who.*, .{ .method = .unicode }));
+        }
+        return out;
+    }
+
+    pub fn write(self: Lead, arena: Allocator, label: *std.ArrayList(u8), i: usize, r: anytype) Allocator.Error!void {
+        try label.print(arena, "#{d}{s}", .{ r.number, finder_mod.pad(arena, self.w_num -| digits(r.number)) });
+        if (self.mixed_state) {
+            const state = i18n.word(r.status());
+            const w = wrap_mod.columns(state, .{ .method = .unicode });
+            try label.print(arena, "  {s}{s}", .{ state, finder_mod.pad(arena, self.w_state -| w) });
+        }
+        if (self.mixed_author) {
+            const who = self.whos[i];
+            const w = wrap_mod.columns(who, .{ .method = .unicode });
+            try label.print(arena, "  {s}{s}", .{ who, finder_mod.pad(arena, self.w_author -| w) });
+        }
+    }
+};
 
 /// The author column's ceiling. A login is short; a bot's is not, and one of
 /// them should not push every title off an eighty-column pane.
@@ -930,40 +988,14 @@ pub fn openPrList(app: *App, all: bool) Allocator.Error!void {
 /// columns can be tested without a network.
 pub fn showPrs(app: *App, arena: Allocator, rows: []const forge.Pr, all: bool) Allocator.Error!void {
     app.files_purpose = .prs;
-
-    // A column earns its width or it is not drawn. Every row open, or
-    // every row the same person's, and the word repeats down the list
-    // saying nothing - and it is still in the panel beside it.
-    var mixed_state = false;
-    var mixed_author = false;
-    var w_num: usize = 0;
-    var w_state: usize = 0;
-    var w_author: usize = 0;
-    const whos = try arena.alloc([]const u8, rows.len);
-    for (rows, whos) |r, *who| {
-        mixed_state = mixed_state or !std.mem.eql(u8, r.status(), rows[0].status());
-        mixed_author = mixed_author or !std.mem.eql(u8, r.author, rows[0].author);
-        who.* = try shortAuthor(arena, r.author, app.glyphs.ellipsis);
-        w_num = @max(w_num, digits(r.number));
-        w_state = @max(w_state, wrap_mod.columns(i18n.word(r.status()), .{ .method = .unicode }));
-        w_author = @max(w_author, wrap_mod.columns(who.*, .{ .method = .unicode }));
-    }
+    const lead: Lead = try .of(app, arena, rows);
     // Only a stacked request names its base: the branch most rows target is
     // the trunk, and saying it on every row says nothing.
     const base = commonBase(rows);
 
-    for (rows, whos) |r, who| {
+    for (rows, 0..) |r, i| {
         var label: std.ArrayList(u8) = .empty;
-        try label.print(arena, "#{d}{s}", .{ r.number, finder_mod.pad(arena, w_num -| digits(r.number)) });
-        if (mixed_state) {
-            const state = i18n.word(r.status());
-            const w = wrap_mod.columns(state, .{ .method = .unicode });
-            try label.print(arena, "  {s}{s}", .{ state, finder_mod.pad(arena, w_state -| w) });
-        }
-        if (mixed_author) {
-            const w = wrap_mod.columns(who, .{ .method = .unicode });
-            try label.print(arena, "  {s}{s}", .{ who, finder_mod.pad(arena, w_author -| w) });
-        }
+        try lead.write(arena, &label, i, r);
         if (!std.mem.eql(u8, r.base_ref, base)) {
             const shown = try path_mod.elide(arena, r.base_ref, base_max, app.glyphs.ellipsis, .{ .method = .unicode });
             try label.print(arena, "  {s} {s}", .{ app.glyphs.target_mark, shown });
@@ -986,6 +1018,7 @@ pub fn showPrs(app: *App, arena: Allocator, rows: []const forge.Pr, all: bool) A
 
     finder_mod.show(app, .{
         .title = if (all) i18n.t(" pull requests ") else i18n.t(" open pull requests "),
+        .keys = listKeys(app, arena),
         .gutter = false,
     });
 }
@@ -1001,6 +1034,19 @@ pub fn digits(n: u32) usize {
     var v = n;
     while (v >= 10) : (v /= 10) d += 1;
     return d;
+}
+
+/// The selected row of the request list or the issue list, in the browser.
+/// The list stays open: the reader is still choosing.
+pub fn browse(app: *App) void {
+    if (app.files_purpose != .prs and app.files_purpose != .issues) return;
+    const i = app.file_list.selected(app.pick_list.items) orelse return;
+    ask(app, .{ .browse = app.pick_list.items[i].key orelse return });
+}
+
+/// The footer key both forge lists add to the shared ones.
+pub fn listKeys(app: *App, arena: Allocator) []const keytext.HelpEntry {
+    return finder_mod.listKeys(app, arena, &.{.{ .cmd = .open_in_browser, .desc = "browser" }});
 }
 
 /// `<CR>` in the request picker: review that one.
@@ -1660,6 +1706,17 @@ const Fake = struct {
         return rows;
     }
 
+    fn issues(_: Allocator, arena: Allocator, _: std.Io, _: bool) forge.Error![]forge.Issue {
+        if (answers != .ok) return err();
+        const rows = try arena.alloc(forge.Issue, 1);
+        rows[0] = .{ .number = 59, .state = "OPEN", .title = "a fake issue" };
+        return rows;
+    }
+
+    fn browseOne(_: Allocator, _: Allocator, _: std.Io, _: u32) forge.Error!void {
+        if (answers != .ok) return err();
+    }
+
     fn remarks(_: Allocator, arena: Allocator, _: std.Io, _: []const u8, _: u32) forge.Error![]forge.Remark {
         if (answers != .ok) return err();
         const out = try arena.alloc(forge.Remark, 1);
@@ -1711,6 +1768,8 @@ const Fake = struct {
         .resolve = resolve,
         .refsOf = refsOf,
         .list = list,
+        .issues = issues,
+        .browse = browseOne,
         .remarks = remarks,
         .viewer = viewer,
         .post = post,

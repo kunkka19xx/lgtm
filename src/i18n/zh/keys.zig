@@ -49,6 +49,7 @@ pub const entries: []const Entry = &.{
     .{ "list the changed files", "列出已变更的文件" },
     .{ "list every file in the project", "列出项目中的所有文件" },
     .{ "list the open pull requests", "列出所有开放的 Pull Request" },
+    .{ "list the open issues", "列出所有开放的 Issue" },
 
     .{ "mark: everything after this is new", "标记: 将此后的所有变动视为新内容" },
     .{ "next turn or commit, ending at the whole change", "下一个轮次或提交，直至全部变更" },

@@ -13,6 +13,7 @@ const config = @import("../config.zig");
 const event = @import("../core/event.zig");
 const keymap = @import("keymap.zig");
 const pr_mod = @import("pr.zig");
+const issues_mod = @import("issues.zig");
 const prompt_mod = @import("prompt.zig");
 const search = @import("search.zig");
 const theme_mod = @import("theme.zig");
@@ -41,6 +42,7 @@ const settings = [_]Setting{
     // every `<Tab>` is a network call for a list the reader already has
     // in the branch they are on.
     .{ .verb = "pr", .names = &.{} },
+    .{ .verb = "issues", .names = &.{"all"} },
     .{ .verb = "post", .names = &.{} },
     .{ .verb = "approve", .names = &.{} },
     .{ .verb = "request-changes", .names = &.{} },
@@ -181,6 +183,7 @@ pub fn submitCommand(app: *App, line: []const u8, body: u16) !void {
     // the table and never will be.
     if (settingOf(typed)) |s| {
         if (std.mem.eql(u8, s.setting.verb, "pr")) return pr_mod.openPr(app, s.arg);
+        if (std.mem.eql(u8, s.setting.verb, "issues")) return issues_mod.command(app, s.arg);
         if (std.mem.eql(u8, s.setting.verb, "post")) return pr_mod.postReview(app, .comment, s.arg);
         if (std.mem.eql(u8, s.setting.verb, "approve")) return pr_mod.postReview(app, .approve, s.arg);
         if (std.mem.eql(u8, s.setting.verb, "request-changes")) return pr_mod.postReview(app, .request_changes, s.arg);

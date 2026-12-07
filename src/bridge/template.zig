@@ -44,6 +44,10 @@ pub const Table = struct {
     /// already means what it says.
     ref_prefix: []const u8 = "PR #{pr} ",
 
+    /// An issue picked from the list. The number is enough for an agent to
+    /// read the rest from the forge; `{url}` is there for whoever wants it.
+    ref_issue: []const u8 = "issue #{number}: {title}",
+
     /// Handing over a whole review: the file that was written, and how many
     /// remarks are in it.
     ///

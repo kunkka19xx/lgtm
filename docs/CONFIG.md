@@ -158,6 +158,7 @@ ask_test      = "{ref}: a table test, not a unit test"
 | `ref_file` | `{path}` | a file too large to render inline, so there is no hunk to point at |
 | `ref_file_line` / `_range` / `_span` | `{path}:{line}` … | a file with no hunks at all, opened and read rather than reviewed, so no `#id` |
 | `ref_prefix` | `PR #{pr} ` | put before every reference while a pull request is on screen, and nothing at all otherwise |
+| `ref_issue` | `issue #{number}: {title}` | `number` `title` `url`, for an issue picked from `<Space>li` |
 | `submit_review` | `review ready: {path} ({count} comment{s})` | `path` `count` `s` |
 | `submit_review_mixed` | `review ready: {path} ({mine} of mine, {theirs} from the request)` | `path` `mine` `theirs` `count` |
 | `ask_why` `ask_revert` `ask_test` `ask_explain` | `{ref} - why this approach?` … | `ref`, whichever of the above the cursor produced |
@@ -482,6 +483,8 @@ rule is easier to hold than fourteen more rows.
 | Command | Default |
 | --- | --- |
 | `pr_list` | `<Space>lp` |
+| `issue_list` | `<Space>li` |
+| `open_in_browser` | `<C-o>`, in the pull request list and the issue list |
 
 **Turns and the mark**
 

@@ -49,6 +49,7 @@ pub const entries: []const Entry = &.{
     .{ "list the changed files", "変更されたファイルを一覧" },
     .{ "list every file in the project", "プロジェクトの全ファイルを一覧" },
     .{ "list the open pull requests", "オープンな PR を一覧" },
+    .{ "list the open issues", "オープンな Issue を一覧" },
 
     .{ "mark: everything after this is new", "マーク: これ以降を新着とする" },
     .{ "next turn or commit, ending at the whole change", "次のターンかコミット、最後は変更全体" },

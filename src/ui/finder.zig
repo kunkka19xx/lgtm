@@ -25,6 +25,7 @@ const git = @import("../core/git.zig");
 const thread_mod = @import("thread.zig");
 const turns_mod = @import("turns.zig");
 const pr_mod = @import("pr.zig");
+const issues_mod = @import("issues.zig");
 const walks = @import("walks.zig");
 const i18n = @import("../i18n/i18n.zig");
 
@@ -255,7 +256,7 @@ pub fn buildPickList(app: *App) void {
     // The picker's rows come from the loop, not from the review, and its
     // arena holds them: rebuilding here would empty the list under the
     // reader's filter.
-    if (app.files_purpose == .panes or app.files_purpose == .prs) return;
+    if (app.files_purpose == .panes or app.files_purpose == .prs or app.files_purpose == .issues) return;
     app.pick_list.clearRetainingCapacity();
     _ = app.pick_arena.reset(.retain_capacity);
     const arena = app.pick_arena.allocator();
@@ -440,6 +441,7 @@ pub fn feedFiles(app: *App, key: event.Key, body: u16) !void {
             const picked = app.file_list.selected(app.pick_list.items);
             if (app.files_purpose == .panes) return pickPane(app, picked);
             if (app.files_purpose == .prs) return pr_mod.pickPr(app, picked);
+            if (app.files_purpose == .issues) return issues_mod.pick(app, picked);
             if (app.files_purpose == .turns) {
                 const i = picked orelse {
                     closeFiles(app);
@@ -636,7 +638,7 @@ pub fn reviewTotals(app: *App) render.Totals {
 pub fn listCurrent(app: *const App) u32 {
     return switch (app.files_purpose) {
         .jump, .mention, .browse => app.file_index,
-        .comments, .turns, .panes, .prs => std.math.maxInt(u32),
+        .comments, .turns, .panes, .prs, .issues => std.math.maxInt(u32),
     };
 }
 
@@ -656,15 +658,20 @@ pub fn closeFiles(app: *App) void {
 /// The comment list's own footer keys, read from the keymap so a remap
 /// moves the footer with the binding.
 pub fn commentListKeys(app: *App, arena: Allocator) []const keytext.HelpEntry {
-    var out: std.ArrayList(keytext.HelpEntry) = .empty;
     // A footer naming a key that does nothing is worse than a shorter one,
     // and posting needs a pull request to post to.
-    const want = [_]struct { cmd: keymap.Command, desc: []const u8, pr_only: bool = false }{
+    return listKeys(app, arena, &.{
         .{ .cmd = .comment_send_one, .desc = "send" },
         .{ .cmd = .comment_send_all, .desc = "send all" },
         .{ .cmd = .comment_post_one, .desc = "post", .pr_only = true },
         .{ .cmd = .comment_drop, .desc = "del" },
-    };
+    });
+}
+
+pub const FooterKey = struct { cmd: keymap.Command, desc: []const u8, pr_only: bool = false };
+
+pub fn listKeys(app: *App, arena: Allocator, want: []const FooterKey) []const keytext.HelpEntry {
+    var out: std.ArrayList(keytext.HelpEntry) = .empty;
     for (want) |w| {
         if (w.pr_only and app.pr.number == 0) continue;
         var buf: [32]u8 = undefined;
