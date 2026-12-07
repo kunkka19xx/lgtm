@@ -658,15 +658,20 @@ pub fn closeFiles(app: *App) void {
 /// The comment list's own footer keys, read from the keymap so a remap
 /// moves the footer with the binding.
 pub fn commentListKeys(app: *App, arena: Allocator) []const keytext.HelpEntry {
-    var out: std.ArrayList(keytext.HelpEntry) = .empty;
     // A footer naming a key that does nothing is worse than a shorter one,
     // and posting needs a pull request to post to.
-    const want = [_]struct { cmd: keymap.Command, desc: []const u8, pr_only: bool = false }{
+    return listKeys(app, arena, &.{
         .{ .cmd = .comment_send_one, .desc = "send" },
         .{ .cmd = .comment_send_all, .desc = "send all" },
         .{ .cmd = .comment_post_one, .desc = "post", .pr_only = true },
         .{ .cmd = .comment_drop, .desc = "del" },
-    };
+    });
+}
+
+pub const FooterKey = struct { cmd: keymap.Command, desc: []const u8, pr_only: bool = false };
+
+pub fn listKeys(app: *App, arena: Allocator, want: []const FooterKey) []const keytext.HelpEntry {
+    var out: std.ArrayList(keytext.HelpEntry) = .empty;
     for (want) |w| {
         if (w.pr_only and app.pr.number == 0) continue;
         var buf: [32]u8 = undefined;

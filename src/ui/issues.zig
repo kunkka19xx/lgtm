@@ -73,6 +73,7 @@ pub fn show(app: *App, arena: Allocator, rows: []const forge.Issue, all: bool) A
 
     finder_mod.show(app, .{
         .title = if (all) i18n.t(" issues ") else i18n.t(" open issues "),
+        .keys = pr_mod.listKeys(app, arena),
         .gutter = false,
     });
 }
@@ -159,6 +160,19 @@ test "picking an issue arms one line for the agent" {
     try testing.expectEqual(event.Mode.normal, fx.app.mode);
     try testing.expectEqual(@as(?App.Delivery, .send), fx.app.want_send);
     try testing.expectEqualStrings("issue #59: View issues list", fx.app.outgoing.items);
+}
+
+test "the browser key asks for the selected row by number" {
+    var fx = try app_mod.Fixture.init(testing.allocator);
+    defer fx.deinit();
+    const rows = [_]forge.Issue{ row(59, "OPEN", "me", "first"), row(27, "OPEN", "me", "second") };
+    try showRows(fx, &rows, false);
+    try testing.expectEqualStrings("browser", fx.app.file_list.extra_keys[0].desc);
+
+    pr_mod.browse(&fx.app);
+    try testing.expectEqual(@as(u32, 59), fx.app.pr.want.?.browse);
+    // Still choosing.
+    try testing.expectEqual(event.Mode.finder, fx.app.mode);
 }
 
 test "no issues is a notice, not an empty list" {

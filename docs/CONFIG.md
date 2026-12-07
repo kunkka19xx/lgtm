@@ -484,6 +484,7 @@ rule is easier to hold than fourteen more rows.
 | --- | --- |
 | `pr_list` | `<Space>lp` |
 | `issue_list` | `<Space>li` |
+| `open_in_browser` | `<C-o>`, in the pull request list and the issue list |
 
 **Turns and the mark**
 

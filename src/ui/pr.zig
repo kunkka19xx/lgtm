@@ -11,6 +11,7 @@ const i18n = @import("../i18n/i18n.zig");
 const App = @import("app.zig").App;
 const notes = @import("notes.zig");
 const finder_mod = @import("finder.zig");
+const keytext = @import("keytext.zig");
 const issues_mod = @import("issues.zig");
 const comments_mod = @import("../core/comments.zig");
 const diff_mod = @import("../core/diff.zig");
@@ -122,6 +123,8 @@ pub const Want = union(enum) {
     list: bool,
     /// `<Space>li`. True takes in the closed ones.
     issues: bool,
+    /// The selected row of either list, in the browser.
+    browse: u32,
     /// A row of the picker, copied out of the pick arena because that is reset
     /// the moment the list closes.
     pick: Pick,
@@ -144,6 +147,7 @@ pub const Want = union(enum) {
                 i18n.t("opening this branch's request"),
             .list => i18n.t("listing pull requests"),
             .issues => i18n.t("listing issues"),
+            .browse => |n| i18n.bufPrint(buf, "opening #{d} in the browser", .{n}) catch i18n.t("opening"),
             .pick => |p| i18n.bufPrint(buf, "opening #{d}", .{p.pr.number}) catch i18n.t("opening"),
             .post => |p| busyLine(buf, .post, p.number),
             .amend => |a| busyLine(buf, .amend, a.number),
@@ -270,6 +274,7 @@ pub const Got = union(enum) {
     opened: Opened,
     rows: []forge.Pr,
     issues: []forge.Issue,
+    browsed: void,
     /// The request's remarks, read again once the post landed: its answer
     /// carries no comment ids, and a remark this checkout posted can only be
     /// edited later through the forge's copy of it. Empty when that read
@@ -306,6 +311,10 @@ pub fn fetch(f: forge.Forge, gpa: Allocator, arena: Allocator, io: std.Io, want:
         .pick => |p| open(f, gpa, arena, io, f.refsOf(gpa, arena, io, p.pr.back()) catch |e| return failure(e), p.login),
         .list => |all| .{ .rows = f.list(gpa, arena, io, all) catch |e| return failure(e) },
         .issues => |all| .{ .issues = f.issues(gpa, arena, io, all) catch |e| return failure(e) },
+        .browse => |n| {
+            f.browse(gpa, arena, io, n) catch |e| return failure(e);
+            return .browsed;
+        },
         .post => |p| {
             f.post(gpa, arena, io, p.repo, p.number, p.payload) catch |e| return failure(e);
             return .{ .posted = f.remarks(gpa, arena, io, p.repo, p.number) catch &.{} };
@@ -354,6 +363,7 @@ pub fn apply(app: *App, want: Want, got: Got) Allocator.Error!void {
                 app.notice.set("gh did not answer in time - no issues listed", .{})
             else
                 app.notice.set("could not list issues - is gh set up?", .{}),
+            .browse => |n| app.notice.set("could not open #{d} in the browser", .{n}),
             .post => |p| if (why == .timed_out)
                 app.notice.set("gh did not answer in time - nothing was posted to #{d}", .{p.number})
             else
@@ -419,6 +429,7 @@ pub fn apply(app: *App, want: Want, got: Got) Allocator.Error!void {
         },
         .opened => |o| enterPr(app, o),
         .issues => |rows| try issues_mod.adopt(app, rows, want.issues),
+        .browsed => app.notice.set("#{d} is open in the browser", .{want.browse}),
         .rows => |rows| {
             if (rows.len == 0) {
                 if (want.list) app.notice.set("no pull requests", .{}) else app.notice.set("no open pull requests", .{});
@@ -1007,6 +1018,7 @@ pub fn showPrs(app: *App, arena: Allocator, rows: []const forge.Pr, all: bool) A
 
     finder_mod.show(app, .{
         .title = if (all) i18n.t(" pull requests ") else i18n.t(" open pull requests "),
+        .keys = listKeys(app, arena),
         .gutter = false,
     });
 }
@@ -1022,6 +1034,19 @@ pub fn digits(n: u32) usize {
     var v = n;
     while (v >= 10) : (v /= 10) d += 1;
     return d;
+}
+
+/// The selected row of the request list or the issue list, in the browser.
+/// The list stays open: the reader is still choosing.
+pub fn browse(app: *App) void {
+    if (app.files_purpose != .prs and app.files_purpose != .issues) return;
+    const i = app.file_list.selected(app.pick_list.items) orelse return;
+    ask(app, .{ .browse = app.pick_list.items[i].key orelse return });
+}
+
+/// The footer key both forge lists add to the shared ones.
+pub fn listKeys(app: *App, arena: Allocator) []const keytext.HelpEntry {
+    return finder_mod.listKeys(app, arena, &.{.{ .cmd = .open_in_browser, .desc = "browser" }});
 }
 
 /// `<CR>` in the request picker: review that one.
@@ -1688,6 +1713,10 @@ const Fake = struct {
         return rows;
     }
 
+    fn browseOne(_: Allocator, _: Allocator, _: std.Io, _: u32) forge.Error!void {
+        if (answers != .ok) return err();
+    }
+
     fn remarks(_: Allocator, arena: Allocator, _: std.Io, _: []const u8, _: u32) forge.Error![]forge.Remark {
         if (answers != .ok) return err();
         const out = try arena.alloc(forge.Remark, 1);
@@ -1740,6 +1769,7 @@ const Fake = struct {
         .refsOf = refsOf,
         .list = list,
         .issues = issues,
+        .browse = browseOne,
         .remarks = remarks,
         .viewer = viewer,
         .post = post,

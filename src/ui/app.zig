@@ -1202,6 +1202,7 @@ pub const App = struct {
             },
             .pr_list => try pr_mod.openPrList(self, false),
             .issue_list => issues_mod.openList(self, false),
+            .open_in_browser => pr_mod.browse(self),
             .file_browse => {
                 if (self.mode == .finder) return finder_mod.closeFiles(self);
                 self.files_purpose = .browse;

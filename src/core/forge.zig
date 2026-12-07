@@ -155,7 +155,7 @@ pub const Event = enum {
 
 /// One forge, as everything above `core/` sees it.
 ///
-/// Ten calls and a payload builder. Deliberately not a general client: these
+/// Eleven calls and a payload builder. Deliberately not a general client: these
 /// are the operations the review loop actually makes, and an operation nothing
 /// calls is one nobody can check still works.
 pub const Forge = struct {
@@ -172,6 +172,8 @@ pub const Forge = struct {
     list: *const fn (Allocator, Allocator, std.Io, bool) Error![]Pr,
     /// The open issues, or every one of them when `all`.
     issues: *const fn (Allocator, Allocator, std.Io, bool) Error![]Issue,
+    /// An issue or a request by number, opened in the reader's browser.
+    browse: *const fn (Allocator, Allocator, std.Io, u32) Error!void,
     /// The inline remarks on one request: the ones carrying a path and a line.
     remarks: *const fn (Allocator, Allocator, std.Io, []const u8, u32) Error![]Remark,
     /// Who the reader is on the forge. Without it their own remark is

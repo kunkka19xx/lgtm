@@ -131,9 +131,11 @@ pub const Files = struct {
     /// file list - which is what the caller needs, since the overlay's indexes
     /// are into a filtered view of it.
     pub fn selected(self: *const Files, files: []const frame.FileEntry) ?u32 {
+        const query = self.filter.text();
+        const numeric = byNumber(files, query);
         var shown: usize = 0;
         for (files, 0..) |f, i| {
-            if (fuzzy.match(matchText(f), self.filter.text()) == null) continue;
+            if (!keeps(f, query, numeric)) continue;
             if (shown == self.index) return @intCast(i);
             shown += 1;
         }
@@ -220,6 +222,12 @@ fn keyMatches(f: frame.FileEntry, query: []const u8) bool {
     return std.mem.startsWith(u8, text, query);
 }
 
+/// The one rule for which rows survive a query. Drawing, counting and
+/// picking all ask it, or Enter opens a row that is not the one highlighted.
+fn keeps(f: frame.FileEntry, query: []const u8, numeric: bool) bool {
+    return if (numeric) keyMatches(f, query) else fuzzy.match(matchText(f), query) != null;
+}
+
 pub fn entries(
     files: []const frame.FileEntry,
     current: u32,
@@ -229,8 +237,7 @@ pub fn entries(
     const numeric = byNumber(files, query);
     var out: std.ArrayList(frame.FileEntry) = .empty;
     for (files, 0..) |f, i| {
-        const keep = if (numeric) keyMatches(f, query) else fuzzy.match(matchText(f), query) != null;
-        if (!keep) continue;
+        if (!keeps(f, query, numeric)) continue;
         var e = f;
         e.current = i == current;
         try out.append(arena, e);
@@ -244,8 +251,7 @@ pub fn count(files: []const frame.FileEntry, query: []const u8) usize {
     const numeric = byNumber(files, query);
     var n: usize = 0;
     for (files) |f| {
-        const keep = if (numeric) keyMatches(f, query) else fuzzy.match(matchText(f), query) != null;
-        if (keep) n += 1;
+        if (keeps(f, query, numeric)) n += 1;
     }
     return n;
 }
@@ -422,6 +428,17 @@ test "a number in the turn list means a turn" {
     const named = try entries(&turns, 0, "render", arena);
     try testing.expectEqual(@as(usize, 1), named.len);
     try testing.expectEqual(@as(u32, 2), named[0].key.?);
+}
+
+test "a number picks the row it shows, not an earlier one that mentions it" {
+    const rows = [_]frame.FileEntry{
+        .{ .path = "#60  Fix 59 tests", .added = 0, .removed = 0, .key = 60 },
+        .{ .path = "#59  View issues list", .added = 0, .removed = 0, .key = 59 },
+    };
+    var list: Files = .{};
+    for ("59") |ch| _ = list.feed(.{ .codepoint = ch, .mods = .{} });
+    try testing.expectEqual(@as(usize, 1), count(&rows, list.filter.text()));
+    try testing.expectEqual(@as(?u32, 1), list.selected(&rows));
 }
 
 test "a number in the file list still searches the path" {

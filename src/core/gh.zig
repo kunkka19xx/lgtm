@@ -50,6 +50,7 @@ pub const github: forge.Forge = .{
     .refsOf = refsOf,
     .list = list,
     .issues = issues,
+    .browse = browse,
     .remarks = remarks,
     .viewer = viewer,
     .post = post,
@@ -265,6 +266,18 @@ pub fn issues(gpa: Allocator, arena: Allocator, io: std.Io, all: bool) Error![]I
     const out = try call(gpa, io, argv, issues_output_max);
     defer out.deinit(gpa);
     return parseIssues(arena, try arena.dupe(u8, out.stdout));
+}
+
+/// `gh browse` rather than an opener of our own: it knows the host, and which
+/// program opens an address on this machine. One number space covers both
+/// issues and requests.
+pub fn browseArgv(arena: Allocator, number: u32) Allocator.Error![]const []const u8 {
+    return arena.dupe([]const u8, &.{ "gh", "browse", try std.fmt.allocPrint(arena, "{d}", .{number}) });
+}
+
+pub fn browse(gpa: Allocator, arena: Allocator, io: std.Io, number: u32) Error!void {
+    const out = try call(gpa, io, try browseArgv(arena, number), view_output_max);
+    out.deinit(gpa);
 }
 
 /// Number to refs: ask `gh` what the request is, then work the rest out.
@@ -736,6 +749,7 @@ test "an issue list asks for open ones unless told otherwise" {
     try testing.expectEqualStrings("open", open[4]);
     try testing.expectEqualStrings("all", (try issuesArgv(arena, true))[4]);
     try testing.expect(std.mem.endsWith(u8, open[open.len - 1], "@tsv"));
+    try testing.expectEqualStrings("59", (try browseArgv(arena, 59))[2]);
 }
 
 test "a list asks for open requests unless told otherwise" {

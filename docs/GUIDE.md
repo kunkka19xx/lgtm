@@ -296,7 +296,9 @@ panel beside the list reads the issue: its state, author, labels and the head
 of its description. Enter types `issue #59: the title` into the agent's input
 and stops there, so you say what to do about it; the line is the `ref_issue`
 template. Typing filters by title, label or author, and digits mean the
-issue's number. `:issues all` takes in the closed ones. This one is not tied
+issue's number. `<C-o>` opens the selected issue in the browser, for the
+images and the comments the panel does not show; the same key works in the
+pull request list. `:issues all` takes in the closed ones. This one is not tied
 to a pull request: it works in any review.
 
 **`<Space>lt` lists its commits, and `]t` `[t` walk them.** A pull request has

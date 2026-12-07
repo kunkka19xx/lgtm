@@ -94,6 +94,8 @@ pub const Command = enum {
     /// The open issues. Enter hands one to the agent rather than opening it:
     /// an issue is something to act on, and the panel beside the list reads it.
     issue_list,
+    /// In either forge list: the selected row, in the browser.
+    open_in_browser,
     toggle_ignored,
     /// "Since I last looked" (`core/checkpoint.zig`). `mark_here` records the
     /// working tree as the reader has now read it; the two steps walk the
@@ -646,6 +648,7 @@ pub const default_bindings: []const Binding = &.{
     .{ .chords = &.{ctrl('x')}, .command = .comment_send_all, .modes = Modes.finder_only },
     .{ .chords = &.{ctrl('p')}, .command = .comment_post_one, .modes = Modes.finder_only },
     .{ .chords = &.{ctrl('d')}, .command = .comment_drop, .modes = Modes.finder_only },
+    .{ .chords = &.{ctrl('o')}, .command = .open_in_browser, .modes = Modes.finder_only },
     // Unadvertised aliases: arrows for hands that reach for them, `<C-n>`/
     // `<C-p>` for hands that learned other finders.
     .{ .chords = &.{c(event.code.down)}, .command = .list_down, .modes = Modes.lists },
