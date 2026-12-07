@@ -291,6 +291,14 @@ Typing digits means the request's number rather than a digit in a title.
 `:pr list all` takes in the merged and closed ones, `:prs` is the short
 spelling, and `:pr 16` still goes straight to one you already know.
 
+**`<Space>li` lists the open issues, and Enter hands one to the agent.** The
+panel beside the list reads the issue: its state, author, labels and the head
+of its description. Enter types `issue #59: the title` into the agent's input
+and stops there, so you say what to do about it; the line is the `ref_issue`
+template. Typing filters by title, label or author, and digits mean the
+issue's number. `:issues all` takes in the closed ones. This one is not tied
+to a pull request: it works in any review.
+
 **`<Space>lt` lists its commits, and `]t` `[t` walk them.** A pull request has
 no agent turns; it has the commits its author built it from, newest first with
 the whole request pinned on top as the way back. The badge reads `COMMIT 3`, and
@@ -727,6 +735,7 @@ documents itself. What follows is the defaults.
 | `<Space>f` | the changed files |
 | `<Space>F` | every file in the project |
 | `<Space>lp` | the open pull requests, to pick one to review |
+| `<Space>li` | the open issues, to hand one to the agent |
 
 Every `]x` has a `<Space>nx` spelling and every `[x` a `<Space>px`, for anyone
 whose terminal makes brackets awkward.
@@ -794,6 +803,7 @@ A second `,` keeps going back rather than turning round, the way vim's does.
 | `:` | run any command by name, `<Tab>` completes (see below) |
 | `:pr [n]` | review a pull request without restarting; bare, the current branch's. `:pr off` comes back to the working tree |
 | `:pr list` | pick one from the open requests. `:pr list all` includes merged and closed; `:prs` is the same as `:pr list` |
+| `:issues` | list the open issues and hand one to the agent. `:issues all` includes closed |
 | `:post` `:approve` `:request-changes` | hand the collected comments to the pull request, as one review |
 | `:q` | quit |
 

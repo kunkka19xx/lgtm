@@ -25,6 +25,7 @@ const git = @import("../core/git.zig");
 const thread_mod = @import("thread.zig");
 const turns_mod = @import("turns.zig");
 const pr_mod = @import("pr.zig");
+const issues_mod = @import("issues.zig");
 const walks = @import("walks.zig");
 const i18n = @import("../i18n/i18n.zig");
 
@@ -255,7 +256,7 @@ pub fn buildPickList(app: *App) void {
     // The picker's rows come from the loop, not from the review, and its
     // arena holds them: rebuilding here would empty the list under the
     // reader's filter.
-    if (app.files_purpose == .panes or app.files_purpose == .prs) return;
+    if (app.files_purpose == .panes or app.files_purpose == .prs or app.files_purpose == .issues) return;
     app.pick_list.clearRetainingCapacity();
     _ = app.pick_arena.reset(.retain_capacity);
     const arena = app.pick_arena.allocator();
@@ -440,6 +441,7 @@ pub fn feedFiles(app: *App, key: event.Key, body: u16) !void {
             const picked = app.file_list.selected(app.pick_list.items);
             if (app.files_purpose == .panes) return pickPane(app, picked);
             if (app.files_purpose == .prs) return pr_mod.pickPr(app, picked);
+            if (app.files_purpose == .issues) return issues_mod.pick(app, picked);
             if (app.files_purpose == .turns) {
                 const i = picked orelse {
                     closeFiles(app);
@@ -636,7 +638,7 @@ pub fn reviewTotals(app: *App) render.Totals {
 pub fn listCurrent(app: *const App) u32 {
     return switch (app.files_purpose) {
         .jump, .mention, .browse => app.file_index,
-        .comments, .turns, .panes, .prs => std.math.maxInt(u32),
+        .comments, .turns, .panes, .prs, .issues => std.math.maxInt(u32),
     };
 }
 

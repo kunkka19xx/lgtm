@@ -68,11 +68,32 @@ pub const Pr = struct {
     /// The state as a reader thinks of it: a draft is one of them, though to
     /// the forge it is a flag on an open request.
     pub fn status(self: Pr) []const u8 {
-        if (self.draft) return "draft";
-        if (std.mem.eql(u8, self.state, "OPEN")) return "open";
-        if (std.mem.eql(u8, self.state, "MERGED")) return "merged";
-        if (std.mem.eql(u8, self.state, "CLOSED")) return "closed";
-        return self.state;
+        return if (self.draft) "draft" else stateWord(self.state);
+    }
+};
+
+fn stateWord(state: []const u8) []const u8 {
+    if (std.mem.eql(u8, state, "OPEN")) return "open";
+    if (std.mem.eql(u8, state, "MERGED")) return "merged";
+    if (std.mem.eql(u8, state, "CLOSED")) return "closed";
+    return state;
+}
+
+/// One issue, as a list row and as the panel beside it.
+pub const Issue = struct {
+    number: u32,
+    /// `OPEN` or `CLOSED`.
+    state: []const u8,
+    author: []const u8 = "",
+    /// Every label's name, comma separated, or empty.
+    labels: []const u8 = "",
+    url: []const u8 = "",
+    title: []const u8,
+    /// The head of it. A panel shows a screenful, not the whole thread.
+    body: []const u8 = "",
+
+    pub fn status(self: Issue) []const u8 {
+        return stateWord(self.state);
     }
 };
 
@@ -134,7 +155,7 @@ pub const Event = enum {
 
 /// One forge, as everything above `core/` sees it.
 ///
-/// Nine calls and a payload builder. Deliberately not a general client: these
+/// Ten calls and a payload builder. Deliberately not a general client: these
 /// are the operations the review loop actually makes, and an operation nothing
 /// calls is one nobody can check still works.
 pub const Forge = struct {
@@ -149,6 +170,8 @@ pub const Forge = struct {
     refsOf: *const fn (Allocator, Allocator, std.Io, Pr) ResolveError!Refs,
     /// The open requests, or every one of them when `all`.
     list: *const fn (Allocator, Allocator, std.Io, bool) Error![]Pr,
+    /// The open issues, or every one of them when `all`.
+    issues: *const fn (Allocator, Allocator, std.Io, bool) Error![]Issue,
     /// The inline remarks on one request: the ones carrying a path and a line.
     remarks: *const fn (Allocator, Allocator, std.Io, []const u8, u32) Error![]Remark,
     /// Who the reader is on the forge. Without it their own remark is

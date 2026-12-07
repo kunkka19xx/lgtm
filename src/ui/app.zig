@@ -44,6 +44,7 @@ const motion = @import("motion.zig");
 const compose_mod = @import("compose.zig");
 const prompt_mod = @import("prompt.zig");
 const pr_mod = @import("pr.zig");
+const issues_mod = @import("issues.zig");
 const thread_mod = @import("thread.zig");
 const turns_mod = @import("turns.zig");
 const walks = @import("walks.zig");
@@ -282,6 +283,8 @@ pub const App = struct {
         panes,
         /// `<Space>lp`: the open pull requests, and Enter reviews one.
         prs,
+        /// `<Space>li`: the open issues, and Enter hands one to the agent.
+        issues,
     } = .jump,
     /// The picker overlay, in `ui/finder.zig`.
     finder_state: finder_mod.State = .{},
@@ -294,6 +297,8 @@ pub const App = struct {
     /// keystroke, and the frame arena is reset between them - which made every
     /// label a slice of freed memory and every filter a miss.
     pick_arena: std.heap.ArenaAllocator = undefined,
+    /// The issue list's rows, their bytes in the pick arena. See `ui/issues.zig`.
+    issue_rows: std.ArrayList(forge_mod.Issue) = .empty,
     /// Everything true only while a pull request is on screen, in `ui/pr.zig`.
     pr: pr_mod.State = .{},
     /// A network call the loop is making off this thread, with a spinner.
@@ -386,6 +391,7 @@ pub const App = struct {
         self.pick_list.deinit(self.gpa);
         self.finder_state.deinit(self.gpa);
         self.pr.deinit(self.gpa);
+        self.issue_rows.deinit(self.gpa);
         if (self.finder_state.project_paths.len > 0) git.freePaths(self.gpa, self.finder_state.project_paths);
         self.frame_arena.deinit();
         self.* = undefined;
@@ -1195,6 +1201,7 @@ pub const App = struct {
                 finder_mod.toggleFiles(self);
             },
             .pr_list => try pr_mod.openPrList(self, false),
+            .issue_list => issues_mod.openList(self, false),
             .file_browse => {
                 if (self.mode == .finder) return finder_mod.closeFiles(self);
                 self.files_purpose = .browse;

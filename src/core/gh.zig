@@ -38,6 +38,7 @@ pub const list_limit = 50;
 pub const Error = forge.Error;
 pub const ResolveError = forge.ResolveError;
 pub const Pr = forge.Pr;
+pub const Issue = forge.Issue;
 pub const Refs = forge.Refs;
 pub const Remark = forge.Remark;
 pub const Event = forge.Event;
@@ -48,6 +49,7 @@ pub const github: forge.Forge = .{
     .resolve = resolve,
     .refsOf = refsOf,
     .list = list,
+    .issues = issues,
     .remarks = remarks,
     .viewer = viewer,
     .post = post,
@@ -205,6 +207,64 @@ pub fn list(gpa: Allocator, arena: Allocator, io: std.Io, all: bool) Error![]Pr 
     const out = try call(gpa, io, argv, list_output_max);
     defer out.deinit(gpa);
     return parseList(arena, try arena.dupe(u8, out.stdout));
+}
+
+/// Fifty bodies, each cut to `issue_body_chars`, with room for multibyte text.
+const issues_output_max = 1 << 20;
+
+/// How much of a body is asked for. The panel beside the list shows about
+/// twenty rows of it, and the agent reads the rest from the forge itself.
+const issue_body_chars = 2000;
+
+/// `@tsv` for the reason `remark_query` uses it: a body is many lines, and a
+/// row has to be one.
+const issue_query = ".[] | [(.number|tostring), .state, (.author.login // \"\"), " ++
+    "([.labels[].name] | join(\", \")), .url, .title, " ++
+    std.fmt.comptimePrint("((.body // \"\")[0:{d}])] | @tsv", .{issue_body_chars});
+
+pub fn issuesArgv(arena: Allocator, all: bool) Allocator.Error![]const []const u8 {
+    return arena.dupe([]const u8, &.{
+        "gh",                                        "issue",
+        "list",                                      "--state",
+        if (all) "all" else "open",                  "--limit",
+        std.fmt.comptimePrint("{d}", .{list_limit}), "--json",
+        "number,state,author,labels,url,title,body", "--jq",
+        issue_query,
+    });
+}
+
+/// A row that does not parse is skipped, as in `parseList`.
+pub fn parseIssues(arena: Allocator, text: []const u8) Allocator.Error![]Issue {
+    var out: std.ArrayList(Issue) = .empty;
+    var rows = std.mem.splitScalar(u8, text, '\n');
+    while (rows.next()) |line| {
+        const row = std.mem.trimEnd(u8, line, "\r");
+        if (row.len == 0) continue;
+        var it = std.mem.splitScalar(u8, row, '\t');
+        const number = std.fmt.parseInt(u32, it.next() orelse continue, 10) catch continue;
+        const state = it.next() orelse continue;
+        const author = it.next() orelse continue;
+        const labels = it.next() orelse continue;
+        const url = it.next() orelse continue;
+        const title = try unescapeTsv(arena, it.next() orelse continue);
+        try out.append(arena, .{
+            .number = number,
+            .state = state,
+            .author = author,
+            .labels = try unescapeTsv(arena, labels),
+            .url = url,
+            .title = title,
+            .body = try unescapeTsv(arena, it.rest()),
+        });
+    }
+    return out.toOwnedSlice(arena);
+}
+
+pub fn issues(gpa: Allocator, arena: Allocator, io: std.Io, all: bool) Error![]Issue {
+    const argv = try issuesArgv(arena, all);
+    const out = try call(gpa, io, argv, issues_output_max);
+    defer out.deinit(gpa);
+    return parseIssues(arena, try arena.dupe(u8, out.stdout));
 }
 
 /// Number to refs: ask `gh` what the request is, then work the rest out.
@@ -643,6 +703,39 @@ test "a list is rows of the same shape, and a bad one costs only itself" {
     try testing.expectEqualStrings("13623ca", rows[0].head_oid);
     // How big the read is, drawn as the file list draws a file's.
     try testing.expectEqual(@as(u32, 112), rows[0].added);
+}
+
+test "issues come back one per row, body and all" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const text =
+        "59\tOPEN\tkunkka19xx\tbug, help wanted\thttps://github.com/o/r/issues/59\tView issues list\tA few things\\r\\n\\n- one\\tand a tab\n" ++
+        "not a row\n" ++
+        "3\tCLOSED\tsomeone\t\thttps://github.com/o/r/issues/3\tNo body\t\n";
+    const rows = try parseIssues(arena, text);
+    try testing.expectEqual(@as(usize, 2), rows.len);
+    try testing.expectEqual(@as(u32, 59), rows[0].number);
+    try testing.expectEqualStrings("open", rows[0].status());
+    try testing.expectEqualStrings("bug, help wanted", rows[0].labels);
+    try testing.expectEqualStrings("View issues list", rows[0].title);
+    try testing.expectEqualStrings("A few things\n\n- one\tand a tab", rows[0].body);
+    try testing.expectEqualStrings("closed", rows[1].status());
+    try testing.expectEqualStrings("", rows[1].labels);
+    try testing.expectEqualStrings("", rows[1].body);
+}
+
+test "an issue list asks for open ones unless told otherwise" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const open = try issuesArgv(arena, false);
+    try testing.expectEqualStrings("issue", open[1]);
+    try testing.expectEqualStrings("open", open[4]);
+    try testing.expectEqualStrings("all", (try issuesArgv(arena, true))[4]);
+    try testing.expect(std.mem.endsWith(u8, open[open.len - 1], "@tsv"));
 }
 
 test "a list asks for open requests unless told otherwise" {
