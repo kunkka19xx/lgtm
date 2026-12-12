@@ -456,8 +456,22 @@ pub fn fit(m: Metrics, selected: usize, area: Area) ?Box {
     };
 }
 
-/// Draws the overlay. Sized to its contents and centred in the body; nothing
-/// here is a written-out key list, because every row is rendered from the
+/// The help box stays put when switching tabs or filtering. Only the list
+/// inside it changes; other popups can still size themselves to their content.
+fn fitHelp(m: Metrics, selected: usize, area: Area) ?Box {
+    const width = @min(area.width -| @min(4, area.width -| 24), max_box_width + 4);
+    const height = @min(area.height -| @min(2, area.height -| 4), 20);
+    const top = area.top + (area.height - height) / 2;
+    var fixed = m;
+    fixed.min_content = width -| 4;
+    var box = fit(fixed, selected, .{ .width = width, .top = top, .height = height }) orelse return null;
+    box.top = top;
+    box.col += (area.width - width) / 2;
+    box.height = height;
+    return box;
+}
+
+/// Draws the overlay centred in the body. The keys are rendered from the
 /// bindings, so a key that moves moves here too.
 pub fn draw(f: Frame, v: HelpView, top: u16, height: u16) Allocator.Error!void {
     const entries = v.entries;
@@ -477,7 +491,7 @@ pub fn draw(f: Frame, v: HelpView, top: u16, height: u16) Allocator.Error!void {
     m.title = f.win.gwidth(title.text);
     m.footer = f.win.gwidth(foot.text);
 
-    const box = fit(m, v.index, .{ .width = f.width(), .top = top, .height = height }) orelse return;
+    const box = fitHelp(m, v.index, .{ .width = f.width(), .top = top, .height = height }) orelse return;
 
     const text_col = box.col + 2;
     const sel = @min(v.index, entries.len -| 1);
@@ -1946,4 +1960,50 @@ test "an empty list and a filtered-out one say different things" {
     // nobody had typed.
     try testing.expectEqualStrings("nothing to list", emptyWhy(""));
     try testing.expectEqualStrings("no file matches", emptyWhy("zzz"));
+}
+
+fn helpBorder(width: u16, height: u16, group: keymap.Group) ![4]u16 {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var screen = try vaxis.Screen.init(testing.allocator, .{ .cols = width, .rows = height, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(testing.allocator);
+    const win: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = height, .screen = &screen };
+    const f: Frame = .{ .win = win, .arena = arena, .theme = @import("theme.zig").default, .glyphs = frame_mod.Glyphs.unicode };
+    const entries = try keytext.helpEntries(keymap.default_bindings, .normal, group, "", arena);
+    try draw(f, .{ .entries = entries, .group = group }, 0, height);
+
+    var corners: [4]u16 = undefined;
+    var found: usize = 0;
+    for (0..height) |r| for (0..width) |c| {
+        const row: u16 = @intCast(r);
+        const col: u16 = @intCast(c);
+        const cell = screen.readCell(col, row) orelse continue;
+        if (std.mem.eql(u8, cell.char.grapheme, f.glyphs.box_tl)) {
+            corners[0..2].* = .{ row, col };
+            found += 1;
+        } else if (std.mem.eql(u8, cell.char.grapheme, f.glyphs.box_br)) {
+            corners[2..4].* = .{ row, col };
+            found += 1;
+        }
+    };
+    try testing.expectEqual(@as(usize, 2), found);
+    return corners;
+}
+
+test "help popup border stays put across tabs" {
+    for ([_][2]u16{ .{ 100, 30 }, .{ 48, 10 } }) |size| {
+        const move = try helpBorder(size[0], size[1], .move);
+        const send = try helpBorder(size[0], size[1], .send);
+        try testing.expectEqual(move, send);
+    }
+}
+
+test "help popup bounds a long tab and scrolls to the selected last row" {
+    const area: Area = .{ .width = 48, .top = 2, .height = 10 };
+    const box = fitHelp(.{ .entries = 40 }, 39, area).?;
+    try testing.expect(box.offset > 0);
+    try testing.expectEqual(@as(usize, 40), box.offset + box.shown);
+    try testing.expect(box.top >= area.top);
+    try testing.expect(box.top + box.height <= area.top + area.height);
 }
