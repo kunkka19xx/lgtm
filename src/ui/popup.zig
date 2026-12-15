@@ -460,7 +460,7 @@ pub fn fit(m: Metrics, selected: usize, area: Area) ?Box {
 /// inside it changes; other popups can still size themselves to their content.
 fn fitHelp(m: Metrics, selected: usize, area: Area) ?Box {
     const width = @min(area.width -| @min(4, area.width -| 24), max_box_width + 4);
-    const height = @min(area.height -| @min(2, area.height -| 4), 20);
+    const height = @min(area.height -| @min(2, area.height -| 5), 20);
     const top = area.top + (area.height - height) / 2;
     var fixed = m;
     fixed.min_content = width -| 4;
@@ -469,6 +469,12 @@ fn fitHelp(m: Metrics, selected: usize, area: Area) ?Box {
     box.col += (area.width - width) / 2;
     box.height = height;
     return box;
+}
+
+fn putHelp(f: Frame, row: u16, col: u16, width: u16, text: []const u8, style: vaxis.Style) void {
+    if (width == 0) return;
+    const end = if (text.len <= width) text.len else wrap_mod.fitFront(text, width, f.method());
+    f.put(row, col, text[0..end], style);
 }
 
 /// Draws the overlay centred in the body. The keys are rendered from the
@@ -497,7 +503,8 @@ pub fn draw(f: Frame, v: HelpView, top: u16, height: u16) Allocator.Error!void {
     const sel = @min(v.index, entries.len -| 1);
     const blank = try chromeOf(f, box, title, foot, m.title, m.footer);
 
-    f.put(box.top + 1, text_col, query, f.theme.prompt);
+    const text_end = text_col + box.content;
+    putHelp(f, box.top + 1, text_col, box.content, query, f.theme.prompt);
 
     const list_top = box.top + 2;
     var i: usize = 0;
@@ -506,29 +513,30 @@ pub fn draw(f: Frame, v: HelpView, top: u16, height: u16) Allocator.Error!void {
         if (col_index >= box.cols) break;
         const row = list_top + @as(u16, @intCast(i % box.per));
         const col = text_col + col_index * (box.column + gap);
-        if (col + m.keys >= box.col + box.width) break;
+        const row_width = @min(box.column, text_end -| col);
+        if (row_width == 0) break;
         const e = entries[box.offset + i];
-        if (box.offset + i == sel) {
-            // The selected row, marked the way the cursor line is marked in
-            // the body - one idea of "you are here" across the whole app.
-            const bg = f.theme.cursor_line.bg;
-            f.put(row, col, blank[0..@min(box.column, blank.len)], f.theme.cursor_line);
-            f.put(row, col, e.keys, frame_mod.withBg(f.theme.accent, bg));
-            f.put(row, col + m.keys + gap, i18n.word(e.desc), frame_mod.withBg(f.theme.text, bg));
-        } else {
-            f.put(row, col, e.keys, f.theme.accent);
-            f.put(row, col + m.keys + gap, i18n.word(e.desc), f.theme.text);
+        const selected = box.offset + i == sel;
+        const bg = f.theme.cursor_line.bg;
+        if (selected) f.put(row, col, blank[0..row_width], f.theme.cursor_line);
+        const keys_style = if (selected) frame_mod.withBg(f.theme.accent, bg) else f.theme.accent;
+        const desc_style = if (selected) frame_mod.withBg(f.theme.text, bg) else f.theme.text;
+        putHelp(f, row, col, @min(m.keys, row_width), e.keys, keys_style);
+        const desc_offset = m.keys + gap;
+        if (desc_offset < row_width) {
+            putHelp(f, row, col + desc_offset, row_width - desc_offset, i18n.word(e.desc), desc_style);
         }
     }
 
-    if (box.hidden > 0) {
+    const overflow_row = list_top + @as(u16, @intCast(box.per));
+    if (box.hidden > 0 and overflow_row < box.top + box.height - 1) {
         // A silently short list is indistinguishable from a keymap that really
-        // is that small.
+        // is that small. Do not trade away the footer when there is no row.
         const more = try i18n.allocPrint(f.arena, "+{d} more", .{box.hidden});
-        f.put(list_top + @as(u16, @intCast(box.per)), text_col, more, f.theme.dim);
+        putHelp(f, overflow_row, text_col, box.content, more, f.theme.dim);
     }
     if (entries.len == 0) {
-        f.put(list_top, text_col, i18n.t("no key matches"), f.theme.dim);
+        putHelp(f, list_top, text_col, box.content, i18n.t("no key matches"), f.theme.dim);
     }
 }
 
@@ -2006,4 +2014,53 @@ test "help popup bounds a long tab and scrolls to the selected last row" {
     try testing.expectEqual(@as(usize, 40), box.offset + box.shown);
     try testing.expect(box.top >= area.top);
     try testing.expect(box.top + box.height <= area.top + area.height);
+}
+
+test "help keeps selected rows and the query inside the border" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var screen = try vaxis.Screen.init(testing.allocator, .{ .cols = 69, .rows = 20, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(testing.allocator);
+    const win: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = 69, .height = 20, .screen = &screen };
+    const f: Frame = .{ .win = win, .arena = arena, .theme = @import("theme.zig").default, .glyphs = frame_mod.Glyphs.unicode };
+    const entries = try keytext.helpEntries(keymap.default_bindings, .normal, .move, "", arena);
+    const selected = entries.len - 1;
+    try draw(f, .{
+        .entries = entries,
+        .index = selected,
+        .group = .move,
+        .query = "a long filter prompt that must not write over the border even when it is visible",
+    }, 0, win.height);
+    const box = fitHelp(.{ .entries = entries.len }, selected, .{ .width = win.width, .top = 0, .height = win.height }).?;
+    const right = box.col + box.width - 1;
+    var row = box.top + 1;
+    while (row < box.top + box.height - 1) : (row += 1) {
+        try testing.expectEqualStrings(f.glyphs.box_v, screen.readCell(right, row).?.char.grapheme);
+    }
+}
+
+test "help never paints the overflow notice on the footer" {
+    const entries: []const keytext.HelpEntry = &.{
+        .{ .keys = "a", .desc = "move" },
+        .{ .keys = "b", .desc = "move" },
+        .{ .keys = "c", .desc = "move" },
+        .{ .keys = "d", .desc = "move" },
+    };
+    for ([_]u16{ 4, 6 }) |body_height| {
+        var a: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer a.deinit();
+        var screen = try vaxis.Screen.init(testing.allocator, .{ .cols = 69, .rows = 10, .x_pixel = 0, .y_pixel = 0 });
+        defer screen.deinit(testing.allocator);
+        const win: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = 69, .height = 10, .screen = &screen };
+        const f: Frame = .{ .win = win, .arena = a.allocator(), .theme = @import("theme.zig").default, .glyphs = frame_mod.Glyphs.unicode };
+        try draw(f, .{ .entries = entries }, 2, body_height);
+        const box = fitHelp(.{ .entries = entries.len }, 0, .{ .width = win.width, .top = 2, .height = body_height }).?;
+        const foot_row = box.top + box.height - 1;
+        const text_col = box.col + 2;
+        try testing.expect(!std.mem.eql(u8, "+", screen.readCell(text_col, foot_row).?.char.grapheme));
+        if (body_height == 6) {
+            try testing.expectEqualStrings("+", screen.readCell(text_col, foot_row - 1).?.char.grapheme);
+        }
+    }
 }
