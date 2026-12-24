@@ -459,22 +459,18 @@ pub fn fit(m: Metrics, selected: usize, area: Area) ?Box {
 /// The help box stays put when switching tabs or filtering. Only the list
 /// inside it changes; other popups can still size themselves to their content.
 fn fitHelp(m: Metrics, selected: usize, area: Area) ?Box {
-    const width = @min(area.width -| @min(4, area.width -| 24), max_box_width + 4);
     const height = @min(area.height -| @min(2, area.height -| 5), 20);
-    const top = area.top + (area.height - height) / 2;
     var fixed = m;
-    fixed.min_content = width -| 4;
-    var box = fit(fixed, selected, .{ .width = width, .top = top, .height = height }) orelse return null;
-    box.top = top;
-    box.col += (area.width - width) / 2;
+    fixed.min_content = max_box_width;
+    var box = fit(fixed, selected, .{ .width = area.width, .top = area.top, .height = height }) orelse return null;
+    box.top = area.top + (area.height - height) / 2;
     box.height = height;
     return box;
 }
 
+/// `Frame.put` clips to the window; this clips to the box.
 fn putHelp(f: Frame, row: u16, col: u16, width: u16, text: []const u8, style: vaxis.Style) void {
-    if (width == 0) return;
-    const end = if (text.len <= width) text.len else wrap_mod.fitFront(text, width, f.method());
-    f.put(row, col, text[0..end], style);
+    f.put(row, col, text[0..wrap_mod.fitFront(text, width, f.method())], style);
 }
 
 /// Draws the overlay centred in the body. The keys are rendered from the
@@ -492,7 +488,7 @@ pub fn draw(f: Frame, v: HelpView, top: u16, height: u16) Allocator.Error!void {
     // The popup's own keys, along the bottom with the filter hint. `<Esc>` is
     // `prompt.zig`'s hardcoded cancel rather than a binding, which is why that
     // one is written out and the rest are generated.
-    const foot = try footerOf(f.arena, filter_lead, v.keys, &.{}, f.width() -| 2);
+    const foot = try footerOf(f.arena, filter_lead, v.keys, &.{}, @min(f.width(), max_box_width + 4) -| 2);
     const query = try std.fmt.allocPrint(f.arena, "{s}{s}", .{ prompt_filter_prefix, v.query });
     m.title = f.win.gwidth(title.text);
     m.footer = f.win.gwidth(foot.text);
@@ -503,35 +499,29 @@ pub fn draw(f: Frame, v: HelpView, top: u16, height: u16) Allocator.Error!void {
     const sel = @min(v.index, entries.len -| 1);
     const blank = try chromeOf(f, box, title, foot, m.title, m.footer);
 
-    const text_end = text_col + box.content;
     putHelp(f, box.top + 1, text_col, box.content, query, f.theme.prompt);
 
     const list_top = box.top + 2;
-    var i: usize = 0;
-    while (i < box.shown and box.per > 0) : (i += 1) {
-        const col_index: u16 = @intCast(i / box.per);
-        if (col_index >= box.cols) break;
-        const row = list_top + @as(u16, @intCast(i % box.per));
-        const col = text_col + col_index * (box.column + gap);
-        const row_width = @min(box.column, text_end -| col);
-        if (row_width == 0) break;
-        const e = entries[box.offset + i];
-        const selected = box.offset + i == sel;
-        const bg = f.theme.cursor_line.bg;
-        if (selected) f.put(row, col, blank[0..row_width], f.theme.cursor_line);
-        const keys_style = if (selected) frame_mod.withBg(f.theme.accent, bg) else f.theme.accent;
-        const desc_style = if (selected) frame_mod.withBg(f.theme.text, bg) else f.theme.text;
-        putHelp(f, row, col, @min(m.keys, row_width), e.keys, keys_style);
-        const desc_offset = m.keys + gap;
-        if (desc_offset < row_width) {
-            putHelp(f, row, col + desc_offset, row_width - desc_offset, i18n.word(e.desc), desc_style);
+    const row_width = @min(box.column, box.content);
+    const desc_offset = m.keys + gap;
+    for (entries[box.offset..][0..box.shown], box.offset..) |e, i| {
+        const row = list_top + @as(u16, @intCast(i - box.offset));
+        var keys_style = f.theme.accent;
+        var desc_style = f.theme.text;
+        if (i == sel) {
+            const bg = f.theme.cursor_line.bg;
+            f.put(row, text_col, blank[0..row_width], f.theme.cursor_line);
+            keys_style = frame_mod.withBg(keys_style, bg);
+            desc_style = frame_mod.withBg(desc_style, bg);
         }
+        putHelp(f, row, text_col, row_width, e.keys, keys_style);
+        putHelp(f, row, text_col + desc_offset, row_width -| desc_offset, i18n.word(e.desc), desc_style);
     }
 
     const overflow_row = list_top + @as(u16, @intCast(box.per));
     if (box.hidden > 0 and overflow_row < box.top + box.height - 1) {
         // A silently short list is indistinguishable from a keymap that really
-        // is that small. Do not trade away the footer when there is no row.
+        // is that small.
         const more = try i18n.allocPrint(f.arena, "+{d} more", .{box.hidden});
         putHelp(f, overflow_row, text_col, box.content, more, f.theme.dim);
     }
@@ -1970,44 +1960,54 @@ test "an empty list and a filtered-out one say different things" {
     try testing.expectEqualStrings("no file matches", emptyWhy("zzz"));
 }
 
-fn helpBorder(width: u16, height: u16, group: keymap.Group) ![4]u16 {
-    var a: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer a.deinit();
-    const arena = a.allocator();
-    var screen = try vaxis.Screen.init(testing.allocator, .{ .cols = width, .rows = height, .x_pixel = 0, .y_pixel = 0 });
-    defer screen.deinit(testing.allocator);
-    const win: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = height, .screen = &screen };
-    const f: Frame = .{ .win = win, .arena = arena, .theme = @import("theme.zig").default, .glyphs = frame_mod.Glyphs.unicode };
-    const entries = try keytext.helpEntries(keymap.default_bindings, .normal, group, "", arena);
-    try draw(f, .{ .entries = entries, .group = group }, 0, height);
-
-    var corners: [4]u16 = undefined;
-    var found: usize = 0;
-    for (0..height) |r| for (0..width) |c| {
-        const row: u16 = @intCast(r);
-        const col: u16 = @intCast(c);
-        const cell = screen.readCell(col, row) orelse continue;
-        if (std.mem.eql(u8, cell.char.grapheme, f.glyphs.box_tl)) {
-            corners[0..2].* = .{ row, col };
-            found += 1;
-        } else if (std.mem.eql(u8, cell.char.grapheme, f.glyphs.box_br)) {
-            corners[2..4].* = .{ row, col };
-            found += 1;
-        }
+/// A frame over a screen of its own, both living in `arena`.
+fn testFrame(arena: Allocator, width: u16, height: u16) !Frame {
+    const screen = try arena.create(vaxis.Screen);
+    screen.* = try vaxis.Screen.init(arena, .{ .cols = width, .rows = height, .x_pixel = 0, .y_pixel = 0 });
+    return .{
+        .win = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = height, .screen = screen },
+        .arena = arena,
+        .theme = @import("theme.zig").default,
+        .glyphs = frame_mod.Glyphs.unicode,
     };
-    try testing.expectEqual(@as(usize, 2), found);
-    return corners;
 }
 
-test "help popup border stays put across tabs" {
-    for ([_][2]u16{ .{ 100, 30 }, .{ 48, 10 } }) |size| {
-        const move = try helpBorder(size[0], size[1], .move);
-        const send = try helpBorder(size[0], size[1], .send);
-        try testing.expectEqual(move, send);
+fn cellAt(f: Frame, row: u16, col: u16) []const u8 {
+    return f.win.screen.readCell(col, row).?.char.grapheme;
+}
+
+fn rowText(f: Frame, row: u16) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (0..f.width()) |col| try out.appendSlice(f.arena, cellAt(f, row, @intCast(col)));
+    return out.items;
+}
+
+test "help keeps its border and both labels on every tab" {
+    for ([_][2]u16{ .{ 48, 10 }, .{ 52, 24 }, .{ 80, 24 }, .{ 100, 30 }, .{ 150, 60 } }) |size| {
+        for (std.enums.values(keymap.Group)) |group| {
+            var a: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer a.deinit();
+            const arena = a.allocator();
+            const f = try testFrame(arena, size[0], size[1]);
+            try draw(f, .{
+                .entries = try keytext.helpEntries(keymap.default_bindings, .normal, group, "", arena),
+                .keys = &.{ .{ .keys = "H", .desc = "tab" }, .{ .keys = "<C-y>", .desc = "copy as [keys]" } },
+                .group = group,
+            }, 0, size[1]);
+
+            // Measured with nothing in the list, so any tab that moves the box
+            // misses these corners.
+            const box = fitHelp(.{}, 0, .{ .width = size[0], .top = 0, .height = size[1] }).?;
+            const bottom = box.top + box.height - 1;
+            try testing.expectEqualStrings(f.glyphs.box_tl, cellAt(f, box.top, box.col));
+            try testing.expectEqualStrings(f.glyphs.box_bl, cellAt(f, bottom, box.col));
+            try testing.expect(std.mem.indexOf(u8, try rowText(f, box.top), "turns  view") != null);
+            try testing.expect(std.mem.indexOf(u8, try rowText(f, bottom), "copy as [keys]") != null);
+        }
     }
 }
 
-test "help popup bounds a long tab and scrolls to the selected last row" {
+test "help scrolls a long tab to the selected last row" {
     const area: Area = .{ .width = 48, .top = 2, .height = 10 };
     const box = fitHelp(.{ .entries = 40 }, 39, area).?;
     try testing.expect(box.offset > 0);
@@ -2020,10 +2020,7 @@ test "help keeps selected rows and the query inside the border" {
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var screen = try vaxis.Screen.init(testing.allocator, .{ .cols = 69, .rows = 20, .x_pixel = 0, .y_pixel = 0 });
-    defer screen.deinit(testing.allocator);
-    const win: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = 69, .height = 20, .screen = &screen };
-    const f: Frame = .{ .win = win, .arena = arena, .theme = @import("theme.zig").default, .glyphs = frame_mod.Glyphs.unicode };
+    const f = try testFrame(arena, 60, 20);
     const entries = try keytext.helpEntries(keymap.default_bindings, .normal, .move, "", arena);
     const selected = entries.len - 1;
     try draw(f, .{
@@ -2031,36 +2028,23 @@ test "help keeps selected rows and the query inside the border" {
         .index = selected,
         .group = .move,
         .query = "a long filter prompt that must not write over the border even when it is visible",
-    }, 0, win.height);
-    const box = fitHelp(.{ .entries = entries.len }, selected, .{ .width = win.width, .top = 0, .height = win.height }).?;
-    const right = box.col + box.width - 1;
-    var row = box.top + 1;
-    while (row < box.top + box.height - 1) : (row += 1) {
-        try testing.expectEqualStrings(f.glyphs.box_v, screen.readCell(right, row).?.char.grapheme);
+    }, 0, f.win.height);
+    const box = fitHelp(.{ .entries = entries.len }, selected, .{ .width = f.width(), .top = 0, .height = f.win.height }).?;
+    for (box.top + 1..box.top + box.height - 1) |row| {
+        try testing.expectEqualStrings(f.glyphs.box_v, cellAt(f, @intCast(row), box.col + box.width - 1));
     }
 }
 
 test "help never paints the overflow notice on the footer" {
-    const entries: []const keytext.HelpEntry = &.{
-        .{ .keys = "a", .desc = "move" },
-        .{ .keys = "b", .desc = "move" },
-        .{ .keys = "c", .desc = "move" },
-        .{ .keys = "d", .desc = "move" },
-    };
+    const entries: [4]keytext.HelpEntry = @splat(.{ .keys = "a", .desc = "move" });
     for ([_]u16{ 4, 6 }) |body_height| {
         var a: std.heap.ArenaAllocator = .init(testing.allocator);
         defer a.deinit();
-        var screen = try vaxis.Screen.init(testing.allocator, .{ .cols = 69, .rows = 10, .x_pixel = 0, .y_pixel = 0 });
-        defer screen.deinit(testing.allocator);
-        const win: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = 69, .height = 10, .screen = &screen };
-        const f: Frame = .{ .win = win, .arena = a.allocator(), .theme = @import("theme.zig").default, .glyphs = frame_mod.Glyphs.unicode };
-        try draw(f, .{ .entries = entries }, 2, body_height);
-        const box = fitHelp(.{ .entries = entries.len }, 0, .{ .width = win.width, .top = 2, .height = body_height }).?;
+        const f = try testFrame(a.allocator(), 69, 10);
+        try draw(f, .{ .entries = &entries }, 2, body_height);
+        const box = fitHelp(.{ .entries = entries.len }, 0, .{ .width = f.width(), .top = 2, .height = body_height }).?;
         const foot_row = box.top + box.height - 1;
-        const text_col = box.col + 2;
-        try testing.expect(!std.mem.eql(u8, "+", screen.readCell(text_col, foot_row).?.char.grapheme));
-        if (body_height == 6) {
-            try testing.expectEqualStrings("+", screen.readCell(text_col, foot_row - 1).?.char.grapheme);
-        }
+        try testing.expect(!std.mem.eql(u8, "+", cellAt(f, foot_row, box.col + 2)));
+        if (body_height == 6) try testing.expectEqualStrings("+", cellAt(f, foot_row - 1, box.col + 2));
     }
 }
