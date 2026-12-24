@@ -57,7 +57,8 @@ pub fn write(out: *std.ArrayList(u8), gpa: Allocator, e: Event) Allocator.Error!
 }
 
 /// Every event at or after `since_s`, oldest first. A line that will not parse
-/// is skipped: a torn write must not cost the reader the rest.
+/// is skipped: a torn write must not cost the reader the rest. A remark saved
+/// and sent with one key was written twice and reads back once, as the send.
 pub fn read(arena: Allocator, bytes: []const u8, since_s: i64) Allocator.Error![]Event {
     var out: std.ArrayList(Event) = .empty;
     var lines = std.mem.splitScalar(u8, bytes, '\n');
@@ -66,7 +67,7 @@ pub fn read(arena: Allocator, bytes: []const u8, since_s: i64) Allocator.Error![
         const kind = std.meta.stringToEnum(Kind, json.string(line, "\"kind\":") orelse continue) orelse continue;
         const when = number(i64, line, "\"when\":");
         if (when < since_s) continue;
-        try out.append(arena, .{
+        const e: Event = .{
             .kind = kind,
             .when_s = when,
             .path = try text(arena, line, "\"path\":"),
@@ -74,9 +75,19 @@ pub fn read(arena: Allocator, bytes: []const u8, since_s: i64) Allocator.Error![
             .turn = number(u32, line, "\"turn\":"),
             .pr = number(u32, line, "\"pr\":"),
             .text = try text(arena, line, "\"text\":"),
-        });
+        };
+        if (out.items.len > 0 and handedOver(out.getLast(), e)) _ = out.pop();
+        try out.append(arena, e);
     }
     return out.items;
+}
+
+/// Whether `next` is the remark `e` on its way to the agent.
+fn handedOver(e: Event, next: Event) bool {
+    if (e.kind != .comment or (next.kind != .sent and next.kind != .copied)) return false;
+    if (next.when_s - e.when_s > 2) return false;
+    const first = std.mem.sliceTo(e.text, '\n');
+    return first.len > 0 and std.mem.indexOf(u8, next.text, first) != null;
 }
 
 fn number(comptime T: type, line: []const u8, key: []const u8) T {
@@ -129,6 +140,20 @@ test "a torn or foreign line costs only itself" {
     , 0);
     try testing.expectEqual(@as(usize, 2), got.len);
     try testing.expectEqualStrings("four", got[1].text);
+}
+
+test "a remark saved and sent in one key is one event" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const got = try read(arena_state.allocator(),
+        \\{"when":10,"kind":"comment","line":9,"path":"a.zig","text":"never backs off\nat all"}
+        \\{"when":11,"kind":"sent","text":"a.zig:9 never backs off at all"}
+        \\{"when":20,"kind":"comment","line":3,"path":"a.zig","text":"why?"}
+        \\{"when":60,"kind":"sent","text":"why?"}
+        \\
+    , 0);
+    try testing.expectEqual(@as(usize, 3), got.len);
+    try testing.expectEqual(Kind.sent, got[0].kind);
 }
 
 test "trimming keeps the newest whole lines" {

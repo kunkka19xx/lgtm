@@ -16,20 +16,24 @@ const snapshot = @import("../snapshot/snapshot.zig");
 const timeline = @import("../snapshot/timeline.zig");
 const walks = @import("walks.zig");
 const recap = @import("recap.zig");
+const path_mod = @import("path.zig");
+const render = @import("render.zig");
+const journal = @import("../core/journal.zig");
 const fs_mod = @import("../io/fs.zig");
 const event = @import("../core/event.zig");
 const theme_mod = @import("theme.zig");
 const i18n = @import("../i18n/i18n.zig");
 
-/// What `the list` holds for the `⋮` row: not a turn, and not the
-/// working tree's `maxInt` either, so opening it can be told from opening
-/// anything else.
-pub const elided_row: u32 = std.math.maxInt(u32) - 1;
-
-/// What `the list` holds for a folded *run*. Distinct from `elided_row`
-/// only so the two can say different things if they ever need to; both
-/// open by expanding.
-pub const run_row: u32 = std.math.maxInt(u32) - 2;
+/// What a row of the turn list is.
+pub const Row = union(enum) {
+    /// The working tree, or the whole of a pull request.
+    working,
+    /// Turns folded away. Opening it unfolds them all.
+    fold,
+    turn: u32,
+    /// Something the reader did. Its strings live in the pick arena.
+    event: journal.Event,
+};
 
 /// How many of the newest turns are always drawn.
 ///
@@ -39,9 +43,8 @@ pub const run_row: u32 = std.math.maxInt(u32) - 2;
 pub const turns_shown: usize = 8;
 
 pub const State = struct {
-    /// Turn numbers behind the rows, so the index the overlay hands back is
-    /// the turn it names.
-    rows: std.ArrayList(u32) = .empty,
+    /// What each row of the overlay stands for.
+    rows: std.ArrayList(Row) = .empty,
     /// Showing every turn rather than eliding the middle. Cleared when the
     /// list opens: a fold expanded once should not stay expanded all day.
     expanded: bool = false,
@@ -177,135 +180,210 @@ pub fn fillTurnRows(app: *App) bool {
     defer app.gpa.free(read.text);
     defer app.gpa.free(read.turns);
 
+    startRows(app);
+    const events = recap.history(app.pick_arena.allocator(), app.io, store.state.name()) catch &.{};
+    layTurns(app, read.turns, events, store.state.reviewed_turn, nowSeconds(app)) catch return false;
+    return true;
+}
+
+fn nowSeconds(app: *const App) i64 {
+    return std.Io.Timestamp.now(app.io, .real).toSeconds();
+}
+
+fn startRows(app: *App) void {
     app.pick_list.clearRetainingCapacity();
     app.turns.rows.clearRetainingCapacity();
     _ = app.pick_arena.reset(.retain_capacity);
+}
+
+fn addRow(app: *App, row: Row, entry: render.FileEntry) Allocator.Error!void {
+    try app.pick_list.append(app.gpa, entry);
+    try app.turns.rows.append(app.gpa, row);
+}
+
+/// `turns` newest first and `events` oldest first, as rows newest first.
+fn layTurns(
+    app: *App,
+    turns: []const timeline.Turn,
+    events: []const journal.Event,
+    marked: u32,
+    now_s: i64,
+) Allocator.Error!void {
     const arena = app.pick_arena.allocator();
-    const now_s: i64 = @intCast(@divFloor(
-        std.Io.Timestamp.now(app.io, .real).toNanoseconds(),
-        std.time.ns_per_s,
-    ));
 
     // The working tree, pinned at the top. The way back has to be in the
     // same list as the way out, or the reader is somewhere with no visible
     // exit - the one thing a history view must never be.
-    var here: u32 = 0;
-    if (app.review.viewing == null) here = 0;
-    app.pick_list.append(app.gpa, .{
-        .path = arena.dupe(u8, i18n.t("│ working tree  now")) catch "working tree",
+    try addRow(app, .working, .{
+        .path = try arena.dupe(u8, i18n.t("│ working tree  now")),
         .added = 0,
         .removed = 0,
         .in_review = false,
         .plain = true,
         .current = app.review.viewing == null,
-    }) catch return false;
-    app.turns.rows.append(app.gpa, std.math.maxInt(u32)) catch return false;
+    });
 
     var age_buf: [24]u8 = undefined;
-    // One row per run of folded turns, not one per turn: the count is the
-    // whole point, and a `⋮` between every pair would be longer than the
-    // list it replaced.
-    const marked = store.state.reviewed_turn;
-    var folded: u32 = 0;
+    var folded: Folded = .{};
+    var left = events.len;
     var i: usize = 0;
-    while (i < read.turns.len) : (i += 1) {
-        const turn = read.turns[i];
-        if (!turnKept(app, turn.number, i, store.state.latest_turn, marked)) {
-            folded += 1;
+    while (i < turns.len) : (i += 1) {
+        const turn = turns[i];
+        while (left > 0 and events[left - 1].when_s >= turn.when_s) {
+            left -= 1;
+            try addEvent(app, arena, events[left], &folded, i, now_s);
+        }
+        if (!turnKept(app, turn.number, i, marked)) {
+            folded.turns += 1;
             continue;
         }
-        if (folded > 0) {
-            if (!appendFold(app, arena, folded, .turn)) return false;
-            folded = 0;
-        }
+        try flushFold(app, arena, &folded, .turn);
+
         // A run of turns over the same file, drawn as one row. `git log`
         // gives them newest first, so the run runs forwards from here and
         // `turn` is its newest member - which is the age worth showing and
-        // the state the work ended at.
+        // the state the work ended at. Something the reader did in between
+        // ends it.
         var run_end = i;
         var run_added = turn.added;
         var run_removed = turn.removed;
-        while (run_end + 1 < read.turns.len and
-            turnKept(app, read.turns[run_end + 1].number, run_end + 1, store.state.latest_turn, marked) and
-            runsWith(app, turn, read.turns[run_end + 1], marked))
-        {
+        while (run_end + 1 < turns.len) {
+            const next = turns[run_end + 1];
+            if (!turnKept(app, next.number, run_end + 1, marked) or !runsWith(app, turn, next, marked)) break;
+            if (left > 0 and events[left - 1].when_s >= next.when_s) break;
             run_end += 1;
-            run_added +|= read.turns[run_end].added;
-            run_removed +|= read.turns[run_end].removed;
+            run_added +|= next.added;
+            run_removed +|= next.removed;
         }
         if (run_end > i) {
-            app.pick_list.append(app.gpa, .{
-                .path = std.fmt.allocPrint(arena, "{s} {d}-{d}  {s}  {s}  ×{d}", .{
+            try addRow(app, .fold, .{
+                .path = try std.fmt.allocPrint(arena, "{s} {d}-{d}  {s}  {s}  ×{d}", .{
                     app.glyphs.run_mark,
-                    read.turns[run_end].number,
+                    turns[run_end].number,
                     turn.number,
                     turn.path,
                     timeline.age(&age_buf, turn.when_s, now_s),
                     run_end - i + 1,
-                }) catch "run",
+                }),
                 .added = run_added,
                 .removed = run_removed,
-                // The counts are the run's, summed, and they are real -
-                // unlike the `⋮` row's, which stands for turns whose
-                // numbers it is not adding up.
-                .in_review = true,
-                .icon_path = arena.dupe(u8, turn.path) catch "",
-            }) catch return false;
-            app.turns.rows.append(app.gpa, run_row) catch return false;
+                .icon_path = try arena.dupe(u8, turn.path),
+            });
             i = run_end;
             continue;
         }
 
-        const shown = turnLabel(arena, turn, store, &age_buf, now_s, app.glyphs);
-        app.pick_list.append(app.gpa, .{
-            .path = shown,
-            // The baseline is not a change - it is what was there before
-            // any were made - so it gets no counts. `+4 -0` beside it
-            // would dress up "this is the starting state" as "the agent
-            // added four lines", which is the same mistake `+0 -0` on an
-            // unchanged file was.
-            .added = if (turn.number == 0) 0 else turn.added,
-            .removed = if (turn.number == 0) 0 else turn.removed,
-            .in_review = turn.number != 0,
-            // The icon comes from the file the turn mostly touched, not
-            // from the composed label. A turn that changed nothing, and
-            // the baseline, name no file and get none.
-            // Copied, not borrowed. `turn.path` points into the `git log`
-            // output that this function frees on the way out, and the row
-            // outlives the call - the label survived only because
-            // `allocPrint` had already copied it. A dangling path read as
-            // a generic file icon instead of a Zig one, which is how it
-            // was noticed rather than how it would usually show.
-            .icon_path = if (turn.number == 0) "" else arena.dupe(u8, turn.path) catch "",
+        // The baseline is not a change - it is what was there before any were
+        // made - so it gets no counts and names no file.
+        const base = turn.number == 0;
+        try addRow(app, .{ .turn = turn.number }, .{
+            .path = turnLabel(arena, turn, marked, &age_buf, now_s, app.glyphs),
+            .added = if (base) 0 else turn.added,
+            .removed = if (base) 0 else turn.removed,
+            .in_review = !base,
+            // Copied: `turn.path` points into the `git log` output, which is
+            // freed while the row lives on.
+            .icon_path = if (base) "" else try arena.dupe(u8, turn.path),
             // Typing a number in this list means a turn, not a digit that
             // happens to appear in an age or a count.
             .key = turn.number,
-            .plain = turn.number == 0 or turn.files == 0,
+            .plain = base or turn.files == 0,
             .current = if (app.review.viewing) |v| v == turn.number else false,
-        }) catch return false;
-        app.turns.rows.append(app.gpa, turn.number) catch return false;
+        });
+    }
+    while (left > 0) {
+        left -= 1;
+        try addEvent(app, arena, events[left], &folded, turns.len, now_s);
     }
     // A session whose oldest turns are folded and whose baseline is gone -
     // pruned by `[snapshot] keep` - ends on the fold rather than dropping
     // the count that says how much is missing.
-    if (folded > 0 and !appendFold(app, arena, folded, .turn)) return false;
-    return true;
+    try flushFold(app, arena, &folded, .turn);
 }
 
-fn appendFold(app: *App, arena: Allocator, folded: u32, noun: enum { turn, commit }) bool {
-    const plural: []const u8 = if (folded == 1) "" else "s";
-    app.pick_list.append(app.gpa, .{
-        .path = switch (noun) {
-            .turn => i18n.allocPrint(arena, "⋮   {d} turn{s}", .{ folded, plural }),
-            .commit => i18n.allocPrint(arena, "⋮   {d} commit{s}", .{ folded, plural }),
-        } catch "⋮",
+/// Something the reader did, `after` turns down the list. Folded with the
+/// turns around it once those are, so it never splits one `⋮` into two.
+fn addEvent(app: *App, arena: Allocator, e: journal.Event, folded: *Folded, after: usize, now_s: i64) Allocator.Error!void {
+    // A pull request's lines are not the working tree's.
+    if (e.pr != 0) return;
+    if (!app.turns.expanded and after > turns_shown) {
+        folded.events += 1;
+        return;
+    }
+    var age_buf: [24]u8 = undefined;
+    const where = try recap.place(arena, e);
+    const words = try recap.said(arena, e);
+    const verb = recap.verb(e.kind);
+    // A remark is its address here, as in the comment list. The panel has the
+    // rest, and a message has no address.
+    // The age comes first there, so a narrow list cuts the words instead.
+    const when = timeline.age(&age_buf, e.when_s, now_s);
+    const what = if (e.kind == .restored)
+        try std.fmt.allocPrint(arena, "{s}  {s}  {s}", .{ where, words, when })
+    else if (where.len > 0)
+        try std.fmt.allocPrint(arena, "{s}  {s}", .{ where, when })
+    else
+        try std.fmt.allocPrint(arena, "{s}  {s}", .{ when, try path_mod.clip(arena, words, said_cols, app.glyphs.ellipsis, .{ .method = .unicode }) });
+    try addRow(app, .{ .event = e }, .{
+        .path = try std.fmt.allocPrint(arena, "│     {s}  {s}", .{ verb, what }),
         .added = 0,
         .removed = 0,
         .in_review = false,
         .plain = true,
-    }) catch return false;
-    app.turns.rows.append(app.gpa, elided_row) catch return false;
-    return true;
+        .filter = try std.fmt.allocPrint(arena, "{s} {s} {s}", .{ verb, where, words }),
+        .preview = if (finder_mod.previews(app)) e.text else "",
+    });
+}
+
+/// Columns of a message its row shows.
+const said_cols = 36;
+
+/// What a `⋮` row stands for.
+const Folded = struct { turns: u32 = 0, events: u32 = 0 };
+
+fn flushFold(app: *App, arena: Allocator, folded: *Folded, noun: enum { turn, commit }) Allocator.Error!void {
+    if (folded.turns == 0 and folded.events == 0) return;
+    const plural: []const u8 = if (folded.turns == 1) "" else "s";
+    var label = switch (noun) {
+        .turn => try i18n.allocPrint(arena, "⋮   {d} turn{s}", .{ folded.turns, plural }),
+        .commit => try i18n.allocPrint(arena, "⋮   {d} commit{s}", .{ folded.turns, plural }),
+    };
+    if (folded.events > 0) label = try i18n.allocPrint(arena, "{s}, {d} from you", .{ label, folded.events });
+    try addRow(app, .fold, .{ .path = label, .added = 0, .removed = 0, .in_review = false, .plain = true });
+    folded.* = .{};
+}
+
+/// `<CR>` on a row. The fold opens in place; everything else closes the list.
+pub fn openRow(app: *App, at: ?u32, body: u16) !void {
+    const i = at orelse return finder_mod.closeFiles(app);
+    if (i >= app.turns.rows.items.len) return finder_mod.closeFiles(app);
+    const row = app.turns.rows.items[i];
+    if (row == .fold) {
+        app.turns.expanded = true;
+        return rebuildTurns(app);
+    }
+    finder_mod.closeFiles(app);
+    switch (row) {
+        .fold => unreachable,
+        .working => try showTurnNumber(app, null, body),
+        .turn => |n| try showTurnNumber(app, n, body),
+        .event => |e| try openEvent(app, e, body),
+    }
+}
+
+fn openEvent(app: *App, e: journal.Event, body: u16) !void {
+    if (e.path.len == 0) {
+        app.notice.set("{s}: {s}", .{ recap.verb(e.kind), e.text });
+        return;
+    }
+    // The line it was written on, in the tree it was written about.
+    try showTurnNumber(app, null, body);
+    // The remark may have moved since, and the store knows where to.
+    var line = @max(e.line, 1);
+    for (app.comments.items()) |n| {
+        if (e.kind == .comment and std.mem.eql(u8, n.path, e.path) and std.mem.eql(u8, n.body, e.text)) line = n.line;
+    }
+    try walks.showComment(app, e.path, line, body);
 }
 
 pub fn byCommit(app: *const App) bool {
@@ -356,31 +434,29 @@ pub fn fillCommitRows(app: *App) bool {
         return false;
     }
 
-    app.pick_list.clearRetainingCapacity();
-    app.turns.rows.clearRetainingCapacity();
-    _ = app.pick_arena.reset(.retain_capacity);
-    const arena = app.pick_arena.allocator();
-    const now_s: i64 = @intCast(@divFloor(
-        std.Io.Timestamp.now(app.io, .real).toNanoseconds(),
-        std.time.ns_per_s,
-    ));
+    startRows(app);
+    layCommits(app, list, nowSeconds(app)) catch return false;
+    return true;
+}
 
-    app.pick_list.append(app.gpa, .{
-        .path = i18n.allocPrint(arena, "│ all of {s}  {d} commit{s}", .{
+fn layCommits(app: *App, list: []const git.Commit, now_s: i64) Allocator.Error!void {
+    const arena = app.pick_arena.allocator();
+    var nb: [288]u8 = undefined;
+    try addRow(app, .working, .{
+        .path = try i18n.allocPrint(arena, "│ all of {s}  {d} commit{s}", .{
             wholeName(app, &nb),
             list.len,
             if (list.len == 1) "" else "s",
-        }) catch "all",
+        }),
         .added = 0,
         .removed = 0,
         .in_review = false,
         .plain = true,
         .current = app.review.viewing == null,
-    }) catch return false;
-    app.turns.rows.append(app.gpa, std.math.maxInt(u32)) catch return false;
+    });
 
     var age_buf: [24]u8 = undefined;
-    var folded: u32 = 0;
+    var folded: Folded = .{};
     var i = list.len;
     while (i > 0) {
         i -= 1;
@@ -389,41 +465,36 @@ pub fn fillCommitRows(app: *App) bool {
         const kept = app.turns.expanded or list.len - 1 - i < turns_shown or n == 1 or
             (if (app.review.viewing) |v| v == n else false);
         if (!kept) {
-            folded += 1;
+            folded.turns += 1;
             continue;
         }
-        if (folded > 0) {
-            if (!appendFold(app, arena, folded, .commit)) return false;
-            folded = 0;
-        }
-        app.pick_list.append(app.gpa, .{
-            .path = std.fmt.allocPrint(arena, "│ {d: <3} {s}  {s}  {s}", .{
+        try flushFold(app, arena, &folded, .commit);
+        try addRow(app, .{ .turn = n }, .{
+            .path = try std.fmt.allocPrint(arena, "│ {d: <3} {s}  {s}  {s}", .{
                 n,
                 c.oid[0..@min(7, c.oid.len)],
                 c.subject,
                 timeline.age(&age_buf, c.when_s, now_s),
-            }) catch "commit",
+            }),
             .added = c.added,
             .removed = c.removed,
             .plain = true,
             .key = n,
             .current = if (app.review.viewing) |v| v == n else false,
-        }) catch return false;
-        app.turns.rows.append(app.gpa, n) catch return false;
+        });
     }
-    return true;
 }
 
-fn showCommit(app: *App, n: u32, body: u16) !void {
+fn showCommit(app: *App, at: ?u32, body: u16) !void {
     var nb: [288]u8 = undefined;
-    if (n == std.math.maxInt(u32)) {
+    const n = at orelse {
         if (app.review.viewing == null) return;
         app.review.showWorking();
         try app.rediff();
         app.clampScroll(body);
         app.notice.set("back to all of {s}", .{wholeName(app, &nb)});
         return;
-    }
+    };
     const list = commits(app) orelse return;
     if (n == 0 or n > list.len) return;
     const c = list[n - 1];
@@ -460,7 +531,7 @@ fn commitStep(app: *App, delta: i32, body: u16) !void {
             app.notice.set("already on all of {s}", .{wholeName(app, &nb)});
             return;
         }
-        return showCommit(app, std.math.maxInt(u32), body);
+        return showCommit(app, null, body);
     }
     if (want < 1) {
         app.notice.set("commit 1 is the first of {s}", .{wholeName(app, &nb)});
@@ -678,22 +749,22 @@ pub fn baseRefFor(app: *App, turn: u32, buf: []u8) []const u8 {
     return buf[0 .. ref.len + 1];
 }
 
-/// Shows one turn by number, or the working tree for the sentinel.
+/// Shows one turn by number, or the working tree for null.
 ///
 /// The same two states `]t` walks between, reached by choosing rather than
 /// by stepping - which is the whole of what the list adds. Nothing here is
 /// a third way to be looking at something.
-pub fn showTurnNumber(app: *App, turn: u32, body: u16) !void {
-    if (byCommit(app)) return showCommit(app, turn, body);
+pub fn showTurnNumber(app: *App, at: ?u32, body: u16) !void {
+    if (byCommit(app)) return showCommit(app, at, body);
     const store = if (app.snap) |*s| s else return;
-    if (turn == std.math.maxInt(u32)) {
+    const turn = at orelse {
         if (app.review.viewing == null) return;
         app.review.showWorking();
         try app.rediff();
         app.clampScroll(body);
         app.notice.set("back to the working tree", .{});
         return;
-    }
+    };
 
     var buf: [128]u8 = undefined;
     const ref = gitobj.refFor(&buf, store.state.name(), turn) catch return;
@@ -757,8 +828,7 @@ pub fn runsWith(app: *const App, a: timeline.Turn, b: timeline.Turn, marked: u32
 /// leaves every turn unread, and the fold fires on nothing at all. The two
 /// ends are what a reader navigates from, which is what smartlog actually
 /// elides around.
-pub fn turnKept(app: *const App, n: u32, index: usize, newest: u32, marked: u32) bool {
-    _ = newest;
+pub fn turnKept(app: *const App, n: u32, index: usize, marked: u32) bool {
     if (app.turns.expanded) return true;
     if (index < turns_shown) return true;
     if (n == 0) return true;
@@ -772,7 +842,7 @@ pub fn turnKept(app: *const App, n: u32, index: usize, newest: u32, marked: u32)
 pub fn turnLabel(
     arena: Allocator,
     turn: timeline.Turn,
-    store: *const snapshot.Store,
+    marked: u32,
     age_buf: []u8,
     now_s: i64,
     glyphs: theme_mod.Glyphs,
@@ -785,7 +855,7 @@ pub fn turnLabel(
     // tool, and a second indicator saying the same thing in the next column
     // is worse than either alone. Borrowing smartlog's spelling was not
     // worth contradicting the tool's own.
-    const rail: []const u8 = if (turn.number == store.state.reviewed_turn and turn.number > 0) "✓" else "│";
+    const rail: []const u8 = if (turn.number == marked and turn.number > 0) "✓" else "│";
     const when = timeline.age(age_buf, turn.when_s, now_s);
 
     if (turn.number == 0) {
@@ -1084,17 +1154,17 @@ test "the fold keeps the newest, the mark, the baseline and where you are" {
 
     // Index 0 is the newest turn, so the first `turns_shown` survive on
     // distance alone.
-    try testing.expect(turnKept(&fx.app, 40, 0, 40, marked));
-    try testing.expect(turnKept(&fx.app, 33, 7, 40, marked));
-    try testing.expect(!turnKept(&fx.app, 32, 8, 40, marked));
+    try testing.expect(turnKept(&fx.app, 40, 0, marked));
+    try testing.expect(turnKept(&fx.app, 33, 7, marked));
+    try testing.expect(!turnKept(&fx.app, 32, 8, marked));
 
     // The three that survive wherever they fall.
-    try testing.expect(turnKept(&fx.app, marked, 37, 40, marked));
-    try testing.expect(turnKept(&fx.app, 0, 40, 40, marked));
-    try testing.expect(turnKept(&fx.app, 17, 23, 40, marked));
+    try testing.expect(turnKept(&fx.app, marked, 37, marked));
+    try testing.expect(turnKept(&fx.app, 0, 40, marked));
+    try testing.expect(turnKept(&fx.app, 17, 23, marked));
 
     // And an ordinary middle turn does not.
-    try testing.expect(!turnKept(&fx.app, 18, 22, 40, marked));
+    try testing.expect(!turnKept(&fx.app, 18, 22, marked));
 }
 
 test "a run is folded only when every turn in it is unremarkable" {
@@ -1148,11 +1218,11 @@ test "elision is by distance, not by read state" {
     // The failure `SNAPSHOTS.md` 5.3b's own rule has: a mark that has stood
     // all morning leaves every turn unread, so a fold keyed on read state
     // fires on nothing at all. Distance folds the middle regardless.
-    try testing.expect(!turnKept(&fx.app, 20, 20, 900, 1));
+    try testing.expect(!turnKept(&fx.app, 20, 20, 1));
 
     // Expanding shows everything, which is what opening the `⋮` row does.
     fx.app.turns.expanded = true;
-    try testing.expect(turnKept(&fx.app, 20, 20, 900, 1));
+    try testing.expect(turnKept(&fx.app, 20, 20, 1));
 }
 
 test "restore refuses when there is no turn to restore from" {
@@ -1446,6 +1516,74 @@ test "undo has nothing to undo until a restore happens" {
     try fx.expectNotice("nothing to undo");
 }
 
+test "what the reader did sits between the turns it happened between" {
+    var fx = try app_mod.Fixture.init(testing.allocator);
+    defer fx.deinit();
+    const turns = [_]timeline.Turn{
+        .{ .number = 3, .when_s = 900, .files = 1, .path = "a.zig" },
+        .{ .number = 2, .when_s = 600, .files = 1, .path = "a.zig" },
+        .{ .number = 1, .when_s = 300, .files = 1, .path = "a.zig" },
+        .{ .number = 0, .when_s = 100, .files = 1, .path = "a.zig" },
+    };
+    const events = [_]journal.Event{
+        .{ .kind = .comment, .when_s = 400, .path = "a.zig", .line = 2, .text = "why 99 here" },
+        .{ .kind = .comment, .when_s = 500, .path = "b.zig", .line = 7, .pr = 63, .text = "elsewhere" },
+        .{ .kind = .sent, .when_s = 950, .text = "a message long enough to be cut off in the row it gets" },
+    };
+    startRows(&fx.app);
+    try layTurns(&fx.app, &turns, &events, 0, 1000);
+
+    const rows = fx.app.turns.rows.items;
+    const list = fx.app.pick_list.items;
+    try testing.expectEqual(@as(usize, 6), rows.len);
+    try testing.expectEqual(rows.len, list.len);
+    try testing.expectEqual(journal.Kind.sent, rows[1].event.kind);
+    // The comment ends the run that would have folded turn 1 in as well.
+    try testing.expectEqual(Row.fold, rows[2]);
+    try testing.expect(std.mem.indexOf(u8, list[2].path, "2-3") != null);
+    try testing.expectEqualStrings("│     comment  a.zig:2  10m ago", list[3].path);
+    try testing.expect(std.mem.indexOf(u8, list[3].filter, "why 99 here") != null);
+    try testing.expectEqual(Row{ .turn = 1 }, rows[4]);
+    try testing.expectEqual(Row{ .turn = 0 }, rows[5]);
+}
+
+test "a long session folds the reader's half into the one fold, and counts it" {
+    var fx = try app_mod.Fixture.init(testing.allocator);
+    defer fx.deinit();
+    var turns: [20]timeline.Turn = undefined;
+    var events: [20]journal.Event = undefined;
+    for (&turns, &events, 0..) |*t, *e, i| {
+        const n: u32 = @intCast(20 - i);
+        t.* = .{ .number = n, .when_s = n * 100, .files = 1, .path = if (n % 2 == 0) "a.zig" else "b.zig" };
+        e.* = .{ .kind = .sent, .when_s = @intCast((i + 1) * 100 + 50), .text = "go on" };
+    }
+    startRows(&fx.app);
+    try layTurns(&fx.app, &turns, &events, 0, 3000);
+
+    var folds: u32 = 0;
+    for (fx.app.turns.rows.items) |r| folds += @intFromBool(r == .fold);
+    try testing.expectEqual(@as(u32, 1), folds);
+    const last = fx.app.pick_list.items[fx.app.pick_list.items.len - 1];
+    try testing.expectEqualStrings("⋮   12 turns, 11 from you", last.path);
+
+    fx.app.turns.expanded = true;
+    startRows(&fx.app);
+    try layTurns(&fx.app, &turns, &events, 0, 3000);
+    try testing.expectEqual(@as(usize, 41), fx.app.turns.rows.items.len);
+}
+
+test "opening a comment from the list lands where the comment is now" {
+    var fx = try app_mod.Fixture.init(testing.allocator);
+    defer fx.deinit();
+    _ = try fx.app.comments.add("b.zig", 3, "moved down");
+    try openEvent(&fx.app, .{ .kind = .comment, .path = "b.zig", .line = 1, .text = "moved down" }, 20);
+    try testing.expectEqualStrings("b.zig", fx.app.current().?.path());
+    try testing.expectEqual(@as(u32, 3), fx.app.cursorLine());
+
+    try openEvent(&fx.app, .{ .kind = .sent, .text = "look again" }, 20);
+    try testing.expectEqualStrings("sent: look again", fx.app.notice.text());
+}
+
 test "a static review lists its commits, newest first, with the whole of it on top" {
     var fx = try app_mod.Fixture.init(testing.allocator);
     defer fx.deinit();
@@ -1467,17 +1605,17 @@ test "a static review lists its commits, newest first, with the whole of it on t
     const list = fx.app.pick_list.items;
 
     try testing.expectEqual(@as(usize, 12), rows.len);
-    try testing.expectEqual(std.math.maxInt(u32), rows[0]);
+    try testing.expectEqual(Row.working, rows[0]);
     try testing.expect(std.mem.indexOf(u8, list[0].path, "all of #13  12 commits") != null);
-    try testing.expectEqual(@as(u32, 12), rows[1]);
+    try testing.expectEqual(Row{ .turn = 12 }, rows[1]);
     try testing.expect(std.mem.indexOf(u8, list[1].path, "0000012  commit number 12") != null);
     try testing.expectEqual(@as(u32, 12), list[1].removed);
-    try testing.expectEqual(@as(u32, 5), rows[8]);
-    try testing.expectEqual(elided_row, rows[9]);
+    try testing.expectEqual(Row{ .turn = 5 }, rows[8]);
+    try testing.expectEqual(Row.fold, rows[9]);
     try testing.expect(std.mem.indexOf(u8, list[9].path, "2 commits") != null);
-    try testing.expectEqual(@as(u32, 2), rows[10]);
+    try testing.expectEqual(Row{ .turn = 2 }, rows[10]);
     try testing.expect(list[10].current);
-    try testing.expectEqual(@as(u32, 1), rows[11]);
+    try testing.expectEqual(Row{ .turn = 1 }, rows[11]);
     try testing.expectEqual(@as(u32, 12), commitCount(&fx.app));
 
     try restoreAsk(&fx.app);

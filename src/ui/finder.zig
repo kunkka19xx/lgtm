@@ -442,27 +442,7 @@ pub fn feedFiles(app: *App, key: event.Key, body: u16) !void {
             if (app.files_purpose == .panes) return pickPane(app, picked);
             if (app.files_purpose == .prs) return pr_mod.pickPr(app, picked);
             if (app.files_purpose == .issues) return issues_mod.pick(app, picked);
-            if (app.files_purpose == .turns) {
-                const i = picked orelse {
-                    closeFiles(app);
-                    return;
-                };
-                const want: u32 = if (i < app.turns.rows.items.len)
-                    app.turns.rows.items[i]
-                else
-                    std.math.maxInt(u32);
-                // Opening the fold shows what it hid rather than opening a
-                // turn: a summary that cannot be opened is a wall, and the
-                // reader is still choosing.
-                if (want == turns_mod.elided_row or want == turns_mod.run_row) {
-                    app.turns.expanded = true;
-                    turns_mod.rebuildTurns(app);
-                    return;
-                }
-                closeFiles(app);
-                try turns_mod.showTurnNumber(app, want, body);
-                return;
-            }
+            if (app.files_purpose == .turns) return turns_mod.openRow(app, picked, body);
             if (app.files_purpose == .comments) {
                 const i = picked orelse {
                     closeFiles(app);

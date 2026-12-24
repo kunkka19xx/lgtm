@@ -501,7 +501,7 @@ uncommitted work is invisible to git until you lose it.
 | | |
 |---|---|
 | `]t` `[t` | walk the turns, ending at the working tree |
-| `<Space>lt` | list them: what each touched, when, how big |
+| `<Space>lt` | list them: what each touched, when, how big, and what you said in between |
 
 The list stays a screenful however long the session runs. The newest few turns
 are always drawn, and so are the mark, `0 original` and the turn you are
@@ -512,6 +512,12 @@ would be a filter that lies.
 Four turns in a row on one file collapse too, as `⣿ 1-4 app.zig ×4`: that is
 one piece of work that took four tries, not four things to read. A run never
 folds across a row that has something of its own to say.
+
+Your own half sits between the turns it happened between: a comment, a message
+that reached the agent, a restore. `<CR>` on a comment goes to the code it is
+about, wherever that has moved to, and the filter reaches the words as well as
+the file. Remarks on a pull request stay out of it, because their lines are not
+these. [`lgtm recap`](#what-happened-this-session) prints the same history.
 
 Two markers earn their place:
 

@@ -84,12 +84,15 @@ pub fn run(gpa: Allocator, io: std.Io, w: *std.Io.Writer, opts_in: Options) Erro
     const turns: []const timeline.Turn = if (state.latest_turn == 0)
         &.{}
     else if (timeline.read(arena, io, state.name(), state.latest_turn, &.{})) |got| got.turns else |_| &.{};
-    const events: []const journal.Event = if (fs.readFile(io, arena, journal.path, 64 << 20)) |bytes|
-        try journal.read(arena, bytes, startOf(state.name()))
-    else |_|
-        &.{};
+    const events = try history(arena, io, state.name());
 
     try draw(arena, w, try merge(arena, turns, events), opts);
+}
+
+/// What the reader did in `session`, oldest first.
+pub fn history(arena: Allocator, io: std.Io, session: []const u8) Allocator.Error![]const journal.Event {
+    const bytes = fs.readFile(io, arena, journal.path, 64 << 20) catch return &.{};
+    return journal.read(arena, bytes, startOf(session));
 }
 
 /// A session id opens with the second it began.
@@ -103,9 +106,8 @@ fn startOf(session: []const u8) i64 {
 fn merge(arena: Allocator, turns: []const timeline.Turn, events: []const journal.Event) Allocator.Error![]Row {
     var out: std.ArrayList(Row) = .empty;
     var left = turns;
-    for (events, 0..) |e, i| {
+    for (events) |e| {
         left = try addTurns(&out, arena, left, e.when_s);
-        if (i + 1 < events.len and saidBy(e, events[i + 1])) continue;
         try out.append(arena, .{ .event = e });
     }
     _ = try addTurns(&out, arena, left, std.math.maxInt(i64));
@@ -121,15 +123,6 @@ fn addTurns(out: *std.ArrayList(Row), arena: Allocator, turns: []const timeline.
         if (t.number != 0 and t.files != 0) try out.append(arena, .{ .turn = t });
     }
     return left;
-}
-
-/// Whether `next` is the same remark being handed over, which is what saving
-/// and sending with one key leaves behind.
-fn saidBy(e: journal.Event, next: journal.Event) bool {
-    if (e.kind != .comment or (next.kind != .sent and next.kind != .copied)) return false;
-    if (next.when_s - e.when_s > 2) return false;
-    const first = std.mem.sliceTo(e.text, '\n');
-    return first.len > 0 and std.mem.indexOf(u8, next.text, first) != null;
 }
 
 fn draw(arena: Allocator, w: *std.Io.Writer, rows: []const Row, opts: Options) Error!void {
@@ -178,13 +171,7 @@ fn draw(arena: Allocator, w: *std.Io.Writer, rows: []const Row, opts: Options) E
 fn labelOf(arena: Allocator, r: Row) Allocator.Error![]const u8 {
     return switch (r) {
         .turn => |x| i18n.allocPrint(arena, "turn {d}", .{x.number}),
-        .event => |e| switch (e.kind) {
-            .comment => i18n.t("comment"),
-            .sent => i18n.t("sent"),
-            .copied => i18n.t("copied"),
-            .restored => i18n.t("restored"),
-            .undid => i18n.t("undid restore"),
-        },
+        .event => |e| verb(e.kind),
     };
 }
 
@@ -205,15 +192,33 @@ fn drawTurn(arena: Allocator, w: *std.Io.Writer, x: timeline.Turn, room: u16, op
     try paint(w, opts.colour, t.dim, tail);
 }
 
-fn drawEvent(arena: Allocator, w: *std.Io.Writer, e: journal.Event, room: u16, opts: Options) Error!void {
+pub fn verb(kind: journal.Kind) []const u8 {
+    return switch (kind) {
+        .comment => i18n.t("comment"),
+        .sent => i18n.t("sent"),
+        .copied => i18n.t("copied"),
+        .restored => i18n.t("restored"),
+        .undid => i18n.t("undid restore"),
+    };
+}
+
+/// Where an event happened, or nothing for a message.
+pub fn place(arena: Allocator, e: journal.Event) Allocator.Error![]const u8 {
     var where: []const u8 = e.path;
     if (e.line > 0) where = try std.fmt.allocPrint(arena, "{s}:{d}", .{ where, e.line });
     if (e.pr > 0) where = try std.fmt.allocPrint(arena, "#{d}{s}{s}", .{ e.pr, if (where.len > 0) " " else "", where });
-    const body = if (e.kind == .restored)
-        try i18n.allocPrint(arena, "from turn {d}", .{e.turn})
-    else
-        try oneLine(arena, e.text);
+    return where;
+}
 
+/// What an event says, on one line.
+pub fn said(arena: Allocator, e: journal.Event) Allocator.Error![]const u8 {
+    if (e.kind == .restored) return i18n.allocPrint(arena, "from turn {d}", .{e.turn});
+    return oneLine(arena, e.text);
+}
+
+fn drawEvent(arena: Allocator, w: *std.Io.Writer, e: journal.Event, room: u16, opts: Options) Error!void {
+    const where = try place(arena, e);
+    const body = try said(arena, e);
     const at = try path_mod.clip(arena, where, room, opts.glyphs.ellipsis, metrics);
     try paint(w, opts.colour, opts.theme.path, at);
     var left = room - wrap.columns(at, metrics);
@@ -253,7 +258,6 @@ const test_turns: []const timeline.Turn = &.{
 
 const test_events: []const journal.Event = &.{
     .{ .kind = .comment, .when_s = 8_500, .path = "src/auth.zig", .line = 47, .text = "why drop\nthe \x1b[31mnull check?" },
-    .{ .kind = .comment, .when_s = 8_600, .path = "src/net.zig", .line = 9, .text = "never backs off" },
     .{ .kind = .sent, .when_s = 8_601, .text = "src/net.zig:9 never backs off" },
     .{ .kind = .restored, .when_s = 9_700, .path = "src/auth_test.zig", .turn = 1 },
 };

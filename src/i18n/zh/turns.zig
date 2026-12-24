@@ -9,6 +9,7 @@ pub const entries: []const Entry = &.{
     .{ "│ all of {s}  {d} commit{s}", "│ {s} 全部  {d} 个提交{[2]-}" },
     .{ "⋮   {d} turn{s}", "⋮   {d} 个轮次{[1]-}" },
     .{ "⋮   {d} commit{s}", "⋮   {d} 个提交{[1]-}" },
+    .{ "{s}, {d} from you", "{s}，来自你 {d} 条" },
     .{ "{s} baseline   before the agent ran  {s}", "{s} 基线   Agent 运行前  {s}" },
     .{ "{s} {d: <3} no change  {s}", "{s} {d: <3} 无变更  {s}" },
     .{ "{s} {d: <3} {s}  {s}  {d} file{s}{s}{s}", "{[0]s} {[1]d: <3} {[2]s}  {[3]s}  {[4]d} 个文件{[5]-}{[6]s}{[7]s}" },
