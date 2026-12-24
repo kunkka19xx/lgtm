@@ -14,6 +14,7 @@ const finder_mod = @import("finder.zig");
 const keytext = @import("keytext.zig");
 const issues_mod = @import("issues.zig");
 const comments_mod = @import("../core/comments.zig");
+const json = @import("../core/json.zig");
 const diff_mod = @import("../core/diff.zig");
 const forge = @import("../core/forge.zig");
 const compose_mod = @import("compose.zig");
@@ -655,7 +656,7 @@ pub fn prepareDrop(app: *App, arena: Allocator, req: Amend) ?Want {
 fn bodyJson(arena: Allocator, text: []const u8) ?[]const u8 {
     var out: std.ArrayList(u8) = .empty;
     out.appendSlice(arena, "{\"body\":") catch return null;
-    comments_mod.quoteJson(&out, arena, text) catch return null;
+    json.quote(&out, arena, text) catch return null;
     out.append(arena, '}') catch return null;
     return out.items;
 }

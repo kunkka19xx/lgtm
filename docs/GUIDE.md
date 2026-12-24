@@ -907,6 +907,7 @@ review with its own `.gitignore`:
 | `.lgtm/branch-NAME.jsonl` | your comments on that branch's working tree |
 | `.lgtm/pr-N.jsonl` | your comments on pull request N |
 | `.lgtm/review-N.md` | what `<C-s>` wrote |
+| `.lgtm/journal.jsonl` | what you wrote, sent and restored, for `lgtm recap` |
 | `.lgtm/state.json` | the session, the turn count, where you read to |
 | `.lgtm/config.toml` | this repository's settings, if you commit one |
 
@@ -1107,10 +1108,10 @@ arguments exactly as typed, and `lgtm` exits with git's exit code. The terminal
 is git's while it runs, so a pager still pages, a prompt still prompts, commit
 still opens your editor, and the colours are git's own.
 
-The words `lgtm` answers itself are `diff`, `status`, `risk`, `themes`, `help`
-and `version`. Six, and the list grows only where the answer here is better
-than the answer there - or, as with `risk`, where there is no answer there at
-all. `lgtm git <command>` reaches past them.
+The words `lgtm` answers itself are `diff`, `status`, `risk`, `recap`,
+`themes`, `serve`, `agent`, `help` and `version`. The list grows only where the
+answer here is better than the answer there - or, as with `risk` and `recap`,
+where there is no answer there at all. `lgtm git <command>` reaches past them.
 
 `lgtm diff` is the review this tool opens with no word at all, and it takes
 refs the way git writes them: `lgtm diff main`, `lgtm diff main HEAD`,
@@ -1175,6 +1176,37 @@ inventing them, which is the side to err on.
 Inside the pane this is the same scan `]w` walks, so a finding printed here is
 a place you can go and read.
 
+### What happened this session
+
+```
+lgtm recap
+```
+
+The agent's turns and what you said about them, on one timeline, newest last:
+
+```
+ 33m ago  turn 1    src/auth.zig  +31 −8  in 3 files
+ 25m ago  comment   src/auth.zig:47  why drop the null check?
+ 23m ago  sent      Please address the review in .lgtm/review-1.md
+  5m ago  turn 2    src/auth.zig  +4 −1  ↺ 1
+  2m ago  restored  src/auth_test.zig  from turn 1
+
+ turns: 2, from you: 3
+```
+
+For coming back after lunch, or for starting a fresh agent that knows nothing
+about the last one: piped, it is plain text with nothing cut, so
+`lgtm recap > notes.txt` is something you can hand it.
+
+It shows the last session. A gap of four hours starts a new one. `↺ 1` is the
+agent putting a file back to how turn 1 left it.
+
+It knows what went through `lgtm` and nothing else. A prompt typed straight
+into the agent's own pane is not here, and a turn is whatever changed the
+working tree, so your own edits count as one too. Your half is kept in
+`.lgtm/journal.jsonl`, on this machine and out of git, and the oldest half of
+it is dropped once it passes 256 KB.
+
 ### Aliasing git to lgtm
 
 ```sh
@@ -1193,6 +1225,7 @@ is the handful of questions `lgtm` answers better:
 | `git status` | the table, with counts and ages |
 | `git status -s`, `git status --porcelain` | git's, unchanged |
 | `git risk` | what the change did to the tests |
+| `git recap` | what happened this session |
 | `git help rebase` | git's man page |
 | `git add -p`, everything else | git's, unchanged |
 

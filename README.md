@@ -104,6 +104,7 @@ question git has no answer to at all:
 
 ```sh
 lgtm risk      # did the agent quietly delete a test, or skip one? exits 1 if so
+lgtm recap     # this session on one timeline: the agent's turns, your remarks
 ```
 
 `alias git=lgtm` holds: what `lgtm` cannot express it hands to git verbatim,

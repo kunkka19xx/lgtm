@@ -90,6 +90,15 @@ pub fn writeStateFile(io: Io, path: []const u8, bytes: []const u8) WriteError!vo
     try Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
 }
 
+/// Adds to a file in `.lgtm/`, creating it. Locked, because two panes on one
+/// repository append to the same one.
+pub fn appendStateFile(io: Io, path: []const u8, bytes: []const u8) !void {
+    std.debug.assert(std.mem.startsWith(u8, path, state_dir ++ "/"));
+
+    try ensureStateDir(io);
+    try append(io, path, bytes, .default_file);
+}
+
 /// Readable by the owner only, parents created. Replaced rather than rewritten,
 /// because creation is the only moment a mode is set.
 pub fn writeSecretFile(io: Io, path: []const u8, bytes: []const u8) !void {
@@ -117,7 +126,11 @@ pub fn privateDir(io: Io, path: []const u8) !void {
 /// Appends to a file only its owner can read, creating it and its parents.
 pub fn appendSecretFile(io: Io, path: []const u8, bytes: []const u8) !void {
     if (std.fs.path.dirname(path)) |dir| try privateDir(io, dir);
-    const file = try Dir.cwd().createFile(io, path, .{ .truncate = false, .lock = .exclusive, .permissions = .fromMode(0o600) });
+    try append(io, path, bytes, .fromMode(0o600));
+}
+
+fn append(io: Io, path: []const u8, bytes: []const u8, permissions: File.Permissions) !void {
+    const file = try Dir.cwd().createFile(io, path, .{ .truncate = false, .lock = .exclusive, .permissions = permissions });
     defer file.close(io);
     try file.writePositionalAll(io, bytes, try file.length(io));
 }

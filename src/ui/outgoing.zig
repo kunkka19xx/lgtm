@@ -18,6 +18,7 @@ const hunk = @import("../core/hunk.zig");
 const keytext = @import("keytext.zig");
 const keymap = @import("keymap.zig");
 const notes = @import("notes.zig");
+const recap = @import("recap.zig");
 const pr_mod = @import("pr.zig");
 const thread_mod = @import("thread.zig");
 const render = @import("render.zig");
@@ -201,7 +202,11 @@ fn storeComposed(app: *App, what: app_mod.ComposeFor, raw: []const u8) !u32 {
         },
         // The line's text goes with the note, so a restart can find it again
         // when the file moved underneath.
-        .fresh => |at| try app.comments.addFull(at.path, at.line, raw, notes.textOfNewLine(app, at.line), at.deleted, at.span),
+        .fresh => |at| blk: {
+            const id = try app.comments.addFull(at.path, at.line, raw, notes.textOfNewLine(app, at.line), at.deleted, at.span);
+            recap.record(app, .{ .kind = .comment, .path = at.path, .line = at.line, .text = raw });
+            break :blk id;
+        },
         else => 0,
     };
 }

@@ -20,12 +20,11 @@ const testrisk = @import("../core/testrisk.zig");
 const highlight = @import("../syntax/highlight.zig");
 const i18n = @import("../i18n/i18n.zig");
 const path_mod = @import("path.zig");
-const preview = @import("preview.zig");
+const paint = @import("preview.zig").paint;
 const theme_mod = @import("theme.zig");
 const wrap = @import("wrap.zig");
 
 const Glyphs = theme_mod.Glyphs;
-const Style = theme_mod.Style;
 const Theme = theme_mod.Theme;
 
 const margin = 1;
@@ -159,7 +158,7 @@ pub fn draw(arena: Allocator, w: *std.Io.Writer, found: []const Finding, opts: O
 
     if (found.len == 0) {
         try w.splatByteAll(' ', margin);
-        try paint(w, opts, t.dim, i18n.t("nothing weakened: the tests check as much as they did"));
+        try paint(w, opts.colour, t.dim, i18n.t("nothing weakened: the tests check as much as they did"));
         try w.writeAll("\n\n");
         return;
     }
@@ -177,27 +176,27 @@ pub fn draw(arena: Allocator, w: *std.Io.Writer, found: []const Finding, opts: O
         total.add(f.risk);
 
         try w.splatByteAll(' ', margin);
-        try paint(w, opts, t.path, f.path);
+        try paint(w, opts.colour, t.path, f.path);
         try w.splatByteAll(' ', gap);
-        try paint(w, opts, t.removed_count, try summary(arena, f.risk));
+        try paint(w, opts.colour, t.removed_count, try summary(arena, f.risk));
         try w.writeByte('\n');
 
         for (f.places) |p| {
             var buf: [16]u8 = undefined;
             const no = std.fmt.bufPrint(&buf, "{d}", .{p.line}) catch "";
             try w.splatByteAll(' ', margin + gap + no_w - wrap.columns(no, metrics));
-            try paint(w, opts, t.line_no, no);
+            try paint(w, opts.colour, t.line_no, no);
             try w.splatByteAll(' ', gap);
             try paint(
                 w,
-                opts,
+                opts.colour,
                 if (p.added) t.add_sign else t.del_sign,
                 if (p.added) opts.glyphs.add else opts.glyphs.del,
             );
             try w.writeByte(' ');
             // The head of the line, not its middle: a test declaration says
             // what it is in its first few words.
-            try paint(w, opts, t.text, try path_mod.clip(
+            try paint(w, opts.colour, t.text, try path_mod.clip(
                 arena,
                 p.text,
                 (opts.cols orelse std.math.maxInt(u16)) -| (margin + gap + no_w + gap + 2),
@@ -208,7 +207,7 @@ pub fn draw(arena: Allocator, w: *std.Io.Writer, found: []const Finding, opts: O
         }
         if (f.more > 0) {
             try w.splatByteAll(' ', margin + gap + no_w + gap + 2);
-            try paint(w, opts, t.dim, try i18n.allocPrint(arena, "{d} more like these", .{f.more}));
+            try paint(w, opts.colour, t.dim, try i18n.allocPrint(arena, "{d} more like these", .{f.more}));
             try w.writeByte('\n');
         }
         try w.writeByte('\n');
@@ -218,12 +217,12 @@ pub fn draw(arena: Allocator, w: *std.Io.Writer, found: []const Finding, opts: O
     // Two sentences rather than one with a suffix: the verb and the pronoun
     // both change with the count, and "1 file check less than they did" is
     // what a suffix gets you.
-    try paint(w, opts, t.text, if (found.len == 1)
+    try paint(w, opts.colour, t.text, if (found.len == 1)
         i18n.t("1 file checks less than it did")
     else
         try i18n.allocPrint(arena, "{d} files check less than they did", .{found.len}));
-    try paint(w, opts, t.dim, ": ");
-    try paint(w, opts, t.removed_count, try summary(arena, total));
+    try paint(w, opts.colour, t.dim, ": ");
+    try paint(w, opts.colour, t.removed_count, try summary(arena, total));
     try w.writeAll("\n\n");
 }
 
@@ -255,11 +254,6 @@ fn summary(arena: Allocator, r: testrisk.Risk) Allocator.Error![]const u8 {
         try out.appendSlice(arena, i18n.t("the file it tested is gone"));
     }
     return out.items;
-}
-
-fn paint(w: *std.Io.Writer, opts: Options, style: Style, text: []const u8) std.Io.Writer.Error!void {
-    if (!opts.colour or text.len == 0) return w.writeAll(text);
-    return preview.styled(w, style, text);
 }
 
 const testing = std.testing;

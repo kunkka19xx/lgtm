@@ -127,7 +127,9 @@ pub const Stdout = struct {
         const buffer = try gpa.alloc(u8, buffer_bytes);
         const file = Io.File.stdout();
         return .{
-            .file_writer = file.writer(io, buffer),
+            // The positional writer starts at offset zero, over whatever `>>` was
+            // appending to.
+            .file_writer = file.writerStreaming(io, buffer),
             .buffer = buffer,
             .gpa = gpa,
         };

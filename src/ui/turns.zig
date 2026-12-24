@@ -15,6 +15,7 @@ const keytext = @import("keytext.zig");
 const snapshot = @import("../snapshot/snapshot.zig");
 const timeline = @import("../snapshot/timeline.zig");
 const walks = @import("walks.zig");
+const recap = @import("recap.zig");
 const fs_mod = @import("../io/fs.zig");
 const event = @import("../core/event.zig");
 const theme_mod = @import("theme.zig");
@@ -565,6 +566,7 @@ pub fn restoreAnswer(app: *App, key: event.Key, body: u16) !void {
         app.notice.set("could not write {s}", .{ask.name()});
         return;
     };
+    recap.record(app, .{ .kind = .restored, .path = ask.name(), .turn = ref_turn });
 
     // What `u` will need: the turn holding the state this just replaced,
     // and a hash of what was written, so undoing can tell "put back what
@@ -644,6 +646,7 @@ pub fn undoRestore(app: *App, body: u16) !void {
         app.notice.set("could not write {s}", .{last.name()});
         return;
     };
+    recap.record(app, .{ .kind = .undid, .path = last.name() });
     const name = last.name();
     var name_buf: [4096]u8 = undefined;
     @memcpy(name_buf[0..name.len], name);

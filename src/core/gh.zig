@@ -17,6 +17,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const comments = @import("comments.zig");
+const json = @import("json.zig");
 const diff = @import("diff.zig");
 const hunk = @import("hunk.zig");
 const git = @import("git.zig");
@@ -599,7 +600,7 @@ pub fn reviewBody(
         if (n.state != .stale and inlineable(files, n.path, n.line, n.span)) {
             if (inlines.items.len > 0) try inlines.append(gpa, ',');
             try inlines.appendSlice(gpa, "{\"path\":");
-            try comments.quoteJson(&inlines, gpa, n.path);
+            try json.quote(&inlines, gpa, n.path);
             // Both ends, which is what a multi-line `suggestion` replaces:
             // three lines out needs three lines in.
             if (n.span > 1) try inlines.print(gpa, ",\"start_line\":{d},\"start_side\":\"RIGHT\"", .{n.line});
@@ -608,7 +609,7 @@ pub fn reviewBody(
             // `LEFT` has nothing to anchor to; the body below says what it was
             // about instead.
             try inlines.print(gpa, ",\"line\":{d},\"side\":\"RIGHT\",\"body\":", .{n.end()});
-            try comments.quoteJson(&inlines, gpa, n.body);
+            try json.quote(&inlines, gpa, n.body);
             try inlines.append(gpa, '}');
             continue;
         }
@@ -629,7 +630,7 @@ pub fn reviewBody(
     try out.appendSlice(gpa, "{\"event\":\"");
     try out.appendSlice(gpa, event.wire());
     try out.appendSlice(gpa, "\",\"body\":");
-    try comments.quoteJson(out, gpa, body.items);
+    try json.quote(out, gpa, body.items);
     try out.appendSlice(gpa, ",\"comments\":[");
     try out.appendSlice(gpa, inlines.items);
     try out.appendSlice(gpa, "]}");

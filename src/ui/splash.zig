@@ -28,7 +28,7 @@ const keymap = @import("keymap.zig");
 const path_mod = @import("path.zig");
 const theme_mod = @import("theme.zig");
 const keytext = @import("keytext.zig");
-const preview = @import("preview.zig");
+const paint = @import("preview.zig").paint;
 const wrap = @import("wrap.zig");
 const i18n = @import("../i18n/i18n.zig");
 
@@ -292,16 +292,6 @@ fn wordmarkWidth(g: theme_mod.Glyphs) u16 {
     var out: u16 = 0;
     for (g.wordmark) |r| out = @max(out, wrap.columns(r, .{ .method = .unicode }));
     return out;
-}
-
-fn paint(
-    w: *std.Io.Writer,
-    colour: bool,
-    style: theme_mod.Style,
-    text: []const u8,
-) std.Io.Writer.Error!void {
-    if (!colour) return w.writeAll(text);
-    return preview.styled(w, style, text);
 }
 
 /// How a command is typed, or null when nothing is bound to it.

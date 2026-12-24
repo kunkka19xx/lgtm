@@ -32,6 +32,7 @@ const app_mod = @import("app.zig");
 const thread_mod = @import("thread.zig");
 const turns_mod = @import("turns.zig");
 const pr_mod = @import("pr.zig");
+const recap = @import("recap.zig");
 const finder_mod = @import("finder.zig");
 const App = app_mod.App;
 const outgoing = @import("outgoing.zig");
@@ -228,6 +229,7 @@ pub fn run(gpa: Allocator, io: std.Io, environ: *std.process.Environ.Map, opts: 
     // a `.lgtm/` left behind by a version that did not write the ignore; a no-op
     // in a repo lgtm has never written to.
     fs.ensureSelfIgnore(io);
+    recap.trim(gpa, io);
     // Notes outlive the process: the whole point of `.lgtm/` is that killing
     // the pane costs scroll position and nothing else.
     app.pr.number = opts.pr;
@@ -565,11 +567,12 @@ fn deliver(
                 saved.set(pane);
             }
             app.notice.set("sent to {s}", .{pane});
+            recap.record(app, .{ .kind = .sent, .text = text });
         },
-        .copied => |why| if (why) |reason|
-            app.notice.set("{s}: copied to the clipboard instead", .{i18n.word(reason)})
-        else
-            app.notice.set("copied to the clipboard", .{}),
+        .copied => |why| if (why) |reason| {
+            app.notice.set("{s}: copied to the clipboard instead", .{i18n.word(reason)});
+            if (how == .send) recap.record(app, .{ .kind = .copied, .text = text });
+        } else app.notice.set("copied to the clipboard", .{}),
     }
 }
 
