@@ -166,18 +166,37 @@ const filter_lead = " ";
 /// The prefix drawn before the filter text, from the prompt that collects it.
 const prompt_filter_prefix = prompt_mod.Kind.help_filter.prefix();
 
-/// One horizontal border of the box, with a label let into it.
-fn borderLine(f: Frame, b: Border, corner_l: []const u8, corner_r: []const u8, label: []const u8, inner: u16) Allocator.Error![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(f.arena, corner_l);
-    const lw = f.win.gwidth(label);
-    const lead: u16 = if (lw == 0) 0 else 1;
-    if (lead > 0) try out.appendSlice(f.arena, try f.rule(b.h, lead));
-    if (lw <= inner) try out.appendSlice(f.arena, label);
-    const used = if (lw <= inner) lead + lw else 0;
-    try out.appendSlice(f.arena, try f.rule(b.h, inner -| used));
-    try out.appendSlice(f.arena, corner_r);
-    return out.toOwnedSlice(f.arena);
+/// One horizontal border of the box, with a label let into it and the label's
+/// keys repainted in the accent. A label that fills the edge gives up the rule
+/// before it, and one too wide is left out, so the corners always meet the sides.
+fn drawEdge(
+    f: Frame,
+    row: u16,
+    box: Box,
+    h: []const u8,
+    corner_l: []const u8,
+    corner_r: []const u8,
+    label: Footer,
+    label_width: u16,
+    style: vaxis.Style,
+) Allocator.Error!void {
+    const inner = box.content + 2;
+    const fits = label_width <= inner;
+    const lead: u16 = @intFromBool(label_width > 0 and label_width < inner);
+    const used = if (fits) lead + label_width else 0;
+    const line = try std.mem.concat(f.arena, u8, &.{
+        corner_l,
+        try f.rule(h, lead),
+        if (fits) label.text else "",
+        try f.rule(h, inner - used),
+        corner_r,
+    });
+    f.put(row, box.col, line, style);
+    if (!fits) return;
+    const label_col = box.col + 1 + lead;
+    for (label.keys) |sp| {
+        f.put(row, label_col + f.win.gwidth(label.text[0..sp.start]), label.text[sp.start..][0..sp.len], f.theme.accent);
+    }
 }
 
 /// Blanks the box, draws its borders and the two labels let into them, and
@@ -223,26 +242,12 @@ fn chromeWith(
     var r: u16 = 0;
     while (r < box.height) : (r += 1) f.put(box.top + r, box.col, blank, f.theme.text);
 
-    const border = border_style;
-    const inner = box.content + 2;
-    f.put(box.top, box.col, try borderLine(f, b, b.tl, b.tr, title.text, inner), border);
-    f.put(box.top + box.height - 1, box.col, try borderLine(f, b, b.bl, b.br, foot.text, inner), border);
-    // `borderLine` lays the label after a corner and one rule glyph, so the
-    // label starts two columns in.
-    if (footer_width <= inner) {
-        for (foot.keys) |sp| {
-            f.put(box.top + box.height - 1, box.col + 2 + f.win.gwidth(foot.text[0..sp.start]), foot.text[sp.start..][0..sp.len], f.theme.accent);
-        }
-    }
-    if (title_width <= inner) {
-        for (title.keys) |sp| {
-            f.put(box.top, box.col + 2 + f.win.gwidth(title.text[0..sp.start]), title.text[sp.start..][0..sp.len], f.theme.accent);
-        }
-    }
+    try drawEdge(f, box.top, box, b.h, b.tl, b.tr, title, title_width, border_style);
+    try drawEdge(f, box.top + box.height - 1, box, b.h, b.bl, b.br, foot, footer_width, border_style);
     var body_row: u16 = 1;
     while (body_row < box.height - 1) : (body_row += 1) {
-        f.put(box.top + body_row, box.col, b.v, border);
-        f.put(box.top + body_row, box.col + box.width - 1, b.v, border);
+        f.put(box.top + body_row, box.col, b.v, border_style);
+        f.put(box.top + body_row, box.col + box.width - 1, b.v, border_style);
     }
     return blank;
 }
@@ -2001,10 +2006,22 @@ test "help keeps its border and both labels on every tab" {
             const bottom = box.top + box.height - 1;
             try testing.expectEqualStrings(f.glyphs.box_tl, cellAt(f, box.top, box.col));
             try testing.expectEqualStrings(f.glyphs.box_bl, cellAt(f, bottom, box.col));
-            try testing.expect(std.mem.indexOf(u8, try rowText(f, box.top), "turns  view") != null);
-            try testing.expect(std.mem.indexOf(u8, try rowText(f, bottom), "copy as [keys]") != null);
+            try testing.expectEqualStrings(f.glyphs.box_tr, cellAt(f, box.top, box.col + box.width - 1));
+            try testing.expectEqualStrings(f.glyphs.box_br, cellAt(f, bottom, box.col + box.width - 1));
+            try testing.expect(std.mem.indexOf(u8, try rowText(f, box.top), " move  jump  send  comment  find  turns  view ") != null);
+            try testing.expect(std.mem.indexOf(u8, try rowText(f, bottom), " H tab  <C-y> copy as [keys]") != null);
         }
     }
+}
+
+test "a label too wide for its border leaves the corners in place" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const f = try testFrame(a.allocator(), 47, 10);
+    try draw(f, .{ .entries = &.{}, .group = .move }, 0, 10);
+    const box = fitHelp(.{}, 0, .{ .width = 47, .top = 0, .height = 10 }).?;
+    try testing.expectEqualStrings(f.glyphs.box_tr, cellAt(f, box.top, box.col + box.width - 1));
+    try testing.expect(std.mem.indexOf(u8, try rowText(f, box.top), "move") == null);
 }
 
 test "help scrolls a long tab to the selected last row" {
