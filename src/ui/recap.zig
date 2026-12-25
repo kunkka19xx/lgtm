@@ -14,6 +14,7 @@ const i18n = @import("../i18n/i18n.zig");
 const snapshot = @import("../snapshot/snapshot.zig");
 const timeline = @import("../snapshot/timeline.zig");
 const App = @import("app.zig").App;
+const notes = @import("notes.zig");
 const path_mod = @import("path.zig");
 const paint = @import("preview.zig").paint;
 const theme_mod = @import("theme.zig");
@@ -23,13 +24,15 @@ const wrap = @import("wrap.zig");
 const metrics: wrap.Metrics = .{ .method = .unicode };
 const gap = 2;
 
-/// Appends one event, stamped with the time and the pull request on screen.
+/// Appends one event, stamped with the time and the review on screen.
 /// Best effort: a history that cannot be written must not stop a review.
 pub fn record(app: *App, event: journal.Event) void {
     if (!app.persist) return;
     var e = event;
     e.when_s = std.Io.Timestamp.now(app.io, .real).toSeconds();
     e.pr = app.pr.number;
+    var buf: notes.PathBuf = undefined;
+    if (e.id != 0) e.store = notes.commentsPath(app, &buf);
     if (app.snap) |*s| e.session = s.state.name();
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(app.gpa);
@@ -128,10 +131,11 @@ fn addTurns(out: *std.ArrayList(Row), arena: Allocator, turns: []const timeline.
 
 fn draw(arena: Allocator, w: *std.Io.Writer, rows: []const Row, opts: Options) Error!void {
     const t = opts.theme;
+    const cols = opts.cols orelse std.math.maxInt(u16);
     try w.writeByte('\n');
     if (rows.len == 0) {
         try w.writeByte(' ');
-        try paint(w, opts.colour, t.dim, i18n.t("nothing to recap yet: turns and messages show up here"));
+        try paint(w, opts.colour, t.dim, try fit(arena, i18n.t("nothing to recap yet: turns and messages show up here"), cols -| 1, opts));
         return w.writeAll("\n\n");
     }
 
@@ -146,14 +150,16 @@ fn draw(arena: Allocator, w: *std.Io.Writer, rows: []const Row, opts: Options) E
         label_w = @max(label_w, wrap.columns(label.*, metrics));
     }
 
-    const room = (opts.cols orelse std.math.maxInt(u16)) -| (1 + age_w + gap + label_w + gap);
+    label_w = @min(label_w, cols -| (1 + age_w + gap));
+    const room = cols -| (1 + age_w + gap + label_w + gap);
     var turn_count: u32 = 0;
-    for (rows, ages, labels) |r, age, label| {
+    for (rows, ages, labels) |r, age, full| {
+        const label = try fit(arena, full, label_w, opts);
         try w.splatByteAll(' ', 1 + age_w - wrap.columns(age, metrics));
         try paint(w, opts.colour, t.dim, age);
         try w.splatByteAll(' ', gap);
         try paint(w, opts.colour, if (r == .turn) t.dim else t.accent, label);
-        try w.splatByteAll(' ', label_w - wrap.columns(label, metrics) + gap);
+        if (room > 0) try w.splatByteAll(' ', label_w - wrap.columns(label, metrics) + gap);
         switch (r) {
             .turn => |x| {
                 turn_count += 1;
@@ -165,8 +171,13 @@ fn draw(arena: Allocator, w: *std.Io.Writer, rows: []const Row, opts: Options) E
     }
 
     try w.writeAll("\n ");
-    try paint(w, opts.colour, t.dim, try i18n.allocPrint(arena, "turns: {d}, from you: {d}", .{ turn_count, rows.len - turn_count }));
+    const total = try i18n.allocPrint(arena, "turns: {d}, from you: {d}", .{ turn_count, rows.len - turn_count });
+    try paint(w, opts.colour, t.dim, try fit(arena, total, cols -| 1, opts));
     try w.writeAll("\n\n");
+}
+
+fn fit(arena: Allocator, text: []const u8, max: u16, opts: Options) Allocator.Error![]const u8 {
+    return path_mod.clip(arena, text, max, opts.glyphs.ellipsis, metrics);
 }
 
 fn labelOf(arena: Allocator, r: Row) Allocator.Error![]const u8 {
@@ -180,12 +191,18 @@ fn drawTurn(arena: Allocator, w: *std.Io.Writer, x: timeline.Turn, room: u16, op
     const t = opts.theme;
     const added = try std.fmt.allocPrint(arena, "+{d}", .{x.added});
     const removed = try std.fmt.allocPrint(arena, "{s}{d}", .{ opts.glyphs.del, x.removed });
-    var tail: []const u8 = "";
-    if (x.files > 1) tail = try i18n.allocPrint(arena, "  in {d} files", .{x.files});
-    if (x.reverted) tail = try std.fmt.allocPrint(arena, "{s}  {s} {d}", .{ tail, opts.glyphs.revert_mark, x.reverted_to });
-
     const counts = gap + wrap.columns(added, metrics) + 1 + wrap.columns(removed, metrics);
-    if (counts + wrap.columns(tail, metrics) > room) tail = "";
+
+    // The revert is the news and the file count is not, so it goes last.
+    var tail: []const u8 = "";
+    if (x.reverted) {
+        const mark = try std.fmt.allocPrint(arena, "  {s} {d}", .{ opts.glyphs.revert_mark, x.reverted_to });
+        if (counts + wrap.columns(mark, metrics) <= room) tail = mark;
+    }
+    if (x.files > 1) {
+        const both = try std.fmt.allocPrint(arena, "{s}{s}", .{ try i18n.allocPrint(arena, "  in {d} files", .{x.files}), tail });
+        if (counts + wrap.columns(both, metrics) <= room) tail = both;
+    }
     if (counts > room) return paint(w, opts.colour, t.path, try path_mod.elideFront(arena, x.path, room, opts.glyphs.ellipsis, metrics));
     const fixed = counts + wrap.columns(tail, metrics);
     try paint(w, opts.colour, t.path, try path_mod.elideFront(arena, x.path, room -| fixed, opts.glyphs.ellipsis, metrics));
@@ -223,7 +240,7 @@ pub fn said(arena: Allocator, e: journal.Event) Allocator.Error![]const u8 {
 fn drawEvent(arena: Allocator, w: *std.Io.Writer, e: journal.Event, room: u16, opts: Options) Error!void {
     const where = try place(arena, e);
     const body = try said(arena, e);
-    const at = try path_mod.clip(arena, where, room, opts.glyphs.ellipsis, metrics);
+    const at = try fit(arena, where, room, opts);
     try paint(w, opts.colour, opts.theme.path, at);
     var left = room - wrap.columns(at, metrics);
     if (at.len > 0 and body.len > 0) {
@@ -231,7 +248,7 @@ fn drawEvent(arena: Allocator, w: *std.Io.Writer, e: journal.Event, room: u16, o
         try w.splatByteAll(' ', gap);
         left -= gap;
     }
-    try paint(w, opts.colour, opts.theme.text, try path_mod.clip(arena, body, left, opts.glyphs.ellipsis, metrics));
+    try paint(w, opts.colour, opts.theme.text, try fit(arena, body, left, opts));
 }
 
 /// Control bytes as spaces: this goes straight to a terminal.
@@ -297,16 +314,41 @@ test "no line is wider than the terminal, and a pipe gets every word" {
         .{ .kind = .comment, .when_s = 9_000, .path = "src/a/very/deep/directory/tree/auth.zig", .line = 1200, .pr = 63, .text = long },
         .{ .kind = .sent, .when_s = 9_500, .text = long },
     };
-    for ([_]u16{ 24, 30, 40, 60, 80 }) |cols| {
+    defer i18n.lang = .en;
+    for ([_]@TypeOf(i18n.lang){ .en, .ja, .zh }) |lang| {
+        i18n.lang = lang;
         var opts = test_opts;
-        opts.cols = cols;
-        var lines = std.mem.splitScalar(u8, try drawn(arena.allocator(), test_turns, events, opts), '\n');
-        while (lines.next()) |line| try testing.expect(wrap.columns(line, metrics) <= cols);
+        for (16..101) |cols| {
+            opts.cols = @intCast(cols);
+            for ([_][]const u8{
+                try drawn(arena.allocator(), test_turns, events, opts),
+                try drawn(arena.allocator(), &.{}, &.{}, opts),
+            }) |out| {
+                var lines = std.mem.splitScalar(u8, out, '\n');
+                while (lines.next()) |line| try testing.expect(wrap.columns(line, metrics) <= cols);
+            }
+        }
     }
+    i18n.lang = .en;
     var piped = test_opts;
     piped.cols = null;
     const out = try drawn(arena.allocator(), &.{}, events, piped);
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, long));
+}
+
+test "a turn that undid an earlier one says so before it counts files" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const turns: []const timeline.Turn = &.{
+        .{ .number = 3, .when_s = 9_700, .files = 3, .added = 4, .removed = 1, .path = "src/auth.zig", .reverted = true, .reverted_to = 1 },
+    };
+    var opts = test_opts;
+    opts.cols = 40;
+    const narrow = try drawn(arena.allocator(), turns, &.{}, opts);
+    try testing.expect(std.mem.indexOf(u8, narrow, "+4 -1  <- 1\n") != null);
+    opts.cols = 80;
+    const wide = try drawn(arena.allocator(), turns, &.{}, opts);
+    try testing.expect(std.mem.indexOf(u8, wide, "+4 -1  in 3 files  <- 1\n") != null);
 }
 
 test "a session with nothing in it says so" {

@@ -150,10 +150,12 @@ pub fn appendSecretFile(io: Io, path: []const u8, bytes: []const u8) !void {
 }
 
 /// With `.lines`, a last line that a crash cut short is ended first, so it
-/// cannot swallow the one being added.
+/// cannot swallow the one being added, and a file made before the permissions
+/// were these is brought to them.
 fn append(io: Io, path: []const u8, bytes: []const u8, permissions: File.Permissions, tail: enum { raw, lines }) !void {
     const file = try Dir.cwd().createFile(io, path, .{ .read = tail == .lines, .truncate = false, .lock = .exclusive, .permissions = permissions });
     defer file.close(io);
+    if (tail == .lines) file.setPermissions(io, permissions) catch {};
     var end = try file.length(io);
     if (tail == .lines and end > 0) {
         var last: [1]u8 = undefined;
@@ -365,10 +367,14 @@ test "a torn last line is ended before the next, and a trim keeps the newest" {
         }
     }.file;
 
-    try append(io, path, "one\n", .default_file, .lines);
+    try append(io, path, "one\n", .default_file, .raw);
     try append(io, path, "to", .default_file, .raw);
-    try append(io, path, "three\n", .default_file, .lines);
+    try append(io, path, "three\n", .fromMode(0o600), .lines);
     try expect(io, path, "one\nto\nthree\n");
+
+    const file = try Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    try testing.expectEqual(@as(u32, 0o600), @as(u32, (try file.stat(io)).permissions.toMode() & 0o777));
 
     const journal = @import("../core/journal.zig");
     try trim(io, gpa, path, 64, journal.trimmed);

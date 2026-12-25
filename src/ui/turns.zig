@@ -19,6 +19,7 @@ const recap = @import("recap.zig");
 const path_mod = @import("path.zig");
 const render = @import("render.zig");
 const journal = @import("../core/journal.zig");
+const notes = @import("notes.zig");
 const fs_mod = @import("../io/fs.zig");
 const event = @import("../core/event.zig");
 const theme_mod = @import("theme.zig");
@@ -205,11 +206,18 @@ fn addRow(app: *App, row: Row, entry: render.FileEntry) Allocator.Error!void {
 fn layTurns(
     app: *App,
     turns: []const timeline.Turn,
-    events: []const journal.Event,
+    said: []const journal.Event,
     marked: u32,
     now_s: i64,
 ) Allocator.Error!void {
     const arena = app.pick_arena.allocator();
+
+    // A pull request's lines are not the working tree's.
+    var ours: std.ArrayList(journal.Event) = .empty;
+    for (said) |e| {
+        if (e.pr == 0) try ours.append(arena, e);
+    }
+    const events = ours.items;
 
     // The working tree, pinned at the top. The way back has to be in the
     // same list as the way out, or the reader is somewhere with no visible
@@ -304,8 +312,6 @@ fn layTurns(
 /// Something the reader did, `after` turns down the list. Folded with the
 /// turns around it once those are, so it never splits one `⋮` into two.
 fn addEvent(app: *App, arena: Allocator, e: journal.Event, folded: *Folded, after: usize, now_s: i64) Allocator.Error!void {
-    // A pull request's lines are not the working tree's.
-    if (e.pr != 0) return;
     if (!app.turns.expanded and after > turns_shown) {
         folded.events += 1;
         return;
@@ -344,11 +350,15 @@ const Folded = struct { turns: u32 = 0, events: u32 = 0 };
 fn flushFold(app: *App, arena: Allocator, folded: *Folded, noun: enum { turn, commit }) Allocator.Error!void {
     if (folded.turns == 0 and folded.events == 0) return;
     const plural: []const u8 = if (folded.turns == 1) "" else "s";
-    var label = switch (noun) {
+    var label: []const u8 = "";
+    if (folded.turns > 0) label = switch (noun) {
         .turn => try i18n.allocPrint(arena, "⋮   {d} turn{s}", .{ folded.turns, plural }),
         .commit => try i18n.allocPrint(arena, "⋮   {d} commit{s}", .{ folded.turns, plural }),
     };
-    if (folded.events > 0) label = try i18n.allocPrint(arena, "{s}, {d} from you", .{ label, folded.events });
+    if (folded.events > 0) label = if (folded.turns > 0)
+        try i18n.allocPrint(arena, "{s}, {d} from you", .{ label, folded.events })
+    else
+        try i18n.allocPrint(arena, "⋮   {d} from you", .{folded.events});
     try addRow(app, .fold, .{ .path = label, .added = 0, .removed = 0, .in_review = false, .plain = true });
     folded.* = .{};
 }
@@ -379,10 +389,13 @@ fn openEvent(app: *App, e: journal.Event, body: u16) !void {
     // The line it was written on, in the tree it was written about.
     try showTurnNumber(app, null, body);
     // The remark may have moved since, and the store knows where to. The text is
-    // checked as well as the id, because each branch numbers its own.
-    var line = @max(e.line, 1);
-    if (app.comments.find(e.id)) |n| {
-        if (std.mem.eql(u8, n.path, e.path) and std.mem.eql(u8, n.body, e.text)) line = n.line;
+    // checked as well, because a deleted comment's number is used again.
+    var line = e.line;
+    var buf: notes.PathBuf = undefined;
+    if (std.mem.eql(u8, e.store, notes.commentsPath(app, &buf))) {
+        if (app.comments.find(e.id)) |n| {
+            if (std.mem.eql(u8, n.path, e.path) and std.mem.eql(u8, n.body, e.text)) line = n.line;
+        }
     }
     try walks.showComment(app, e.path, line, body);
 }
@@ -1573,18 +1586,52 @@ test "a long session folds the reader's half into the one fold, and counts it" {
     try testing.expectEqual(@as(usize, 41), fx.app.turns.rows.items.len);
 }
 
+test "a remark on a pull request splits nothing, and a fold of remarks counts no turns" {
+    var fx = try app_mod.Fixture.init(testing.allocator);
+    defer fx.deinit();
+    const pair = [_]timeline.Turn{
+        .{ .number = 2, .when_s = 600, .files = 1, .path = "a.zig" },
+        .{ .number = 1, .when_s = 300, .files = 1, .path = "a.zig" },
+    };
+    startRows(&fx.app);
+    try layTurns(&fx.app, &pair, &.{.{ .kind = .comment, .when_s = 400, .path = "b.zig", .line = 7, .pr = 63, .text = "x" }}, 0, 1000);
+    try testing.expectEqual(@as(usize, 2), fx.app.turns.rows.items.len);
+
+    // Turn 1 is marked and so kept, and the baseline is always kept.
+    var turns: [10]timeline.Turn = undefined;
+    for (&turns, 0..) |*x, i| {
+        const n: u32 = @intCast(9 - i);
+        x.* = .{ .number = n, .when_s = n * 100, .files = 1, .path = if (n % 2 == 0) "a.zig" else "b.zig" };
+    }
+    startRows(&fx.app);
+    try layTurns(&fx.app, &turns, &.{.{ .kind = .sent, .when_s = 50, .text = "start" }}, 1, 1000);
+    const list = fx.app.pick_list.items;
+    try testing.expectEqualStrings("⋮   1 from you", list[list.len - 2].path);
+}
+
 test "opening a comment from the list lands where the comment is now" {
     var fx = try app_mod.Fixture.init(testing.allocator);
     defer fx.deinit();
     const id = try fx.app.comments.add("b.zig", 3, "why?");
     _ = try fx.app.comments.add("b.zig", 2, "why?");
-    try openEvent(&fx.app, .{ .kind = .comment, .id = id, .path = "b.zig", .line = 1, .text = "why?" }, 20);
+    var buf: notes.PathBuf = undefined;
+    const store = notes.commentsPath(&fx.app, &buf);
+    try openEvent(&fx.app, .{ .kind = .comment, .id = id, .store = store, .path = "b.zig", .line = 1, .text = "why?" }, 20);
     try testing.expectEqualStrings("b.zig", fx.app.current().?.path());
     try testing.expectEqual(@as(u32, 3), fx.app.cursorLine());
 
-    // A comment the store no longer has opens where it was written.
-    try openEvent(&fx.app, .{ .kind = .comment, .id = 99, .path = "b.zig", .line = 1, .text = "why?" }, 20);
+    // Another branch's comment, or one since deleted, opens where it was written.
+    try openEvent(&fx.app, .{ .kind = .comment, .id = id, .store = ".lgtm/branch-other.jsonl", .path = "b.zig", .line = 2, .text = "why?" }, 20);
+    try testing.expectEqual(@as(u32, 2), fx.app.cursorLine());
+    try openEvent(&fx.app, .{ .kind = .comment, .id = 99, .store = store, .path = "b.zig", .line = 1, .text = "why?" }, 20);
     try testing.expectEqual(@as(u32, 1), fx.app.cursorLine());
+
+    // A restore names a file and no line, and a file that has gone is only gone.
+    try openEvent(&fx.app, .{ .kind = .restored, .path = "a.zig", .turn = 1 }, 20);
+    try testing.expectEqualStrings("a.zig", fx.app.current().?.path());
+    try testing.expect(fx.app.preview == null);
+    try openEvent(&fx.app, .{ .kind = .undid, .path = "no/such/file.zig" }, 20);
+    try testing.expectEqualStrings("no/such/file.zig is gone", fx.app.notice.text());
 
     try openEvent(&fx.app, .{ .kind = .sent, .text = "look again" }, 20);
     try testing.expectEqualStrings("sent: look again", fx.app.notice.text());

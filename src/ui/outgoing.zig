@@ -197,8 +197,11 @@ pub fn saveComposedComment(app: *App, body: u16) !?u32 {
 fn storeComposed(app: *App, what: app_mod.ComposeFor, raw: []const u8) !u32 {
     return switch (what) {
         .edit => |id| blk: {
+            // What the agent was given stays as it was given, so new words after
+            // that are a new comment to the journal.
+            const sent = if (app.comments.find(id)) |n| n.state == .sent else false;
             try app.comments.edit(id, raw);
-            if (app.comments.find(id)) |n| recap.record(app, .{ .kind = .edited, .id = id, .path = n.path, .line = n.line, .text = raw });
+            if (app.comments.find(id)) |n| recap.record(app, .{ .kind = if (sent) .comment else .edited, .id = id, .path = n.path, .line = n.line, .text = raw });
             break :blk id;
         },
         // The line's text goes with the note, so a restart can find it again
@@ -225,6 +228,7 @@ pub fn composeSendNow(app: *App, body: u16) !void {
     const id = try saveComposedComment(app, body) orelse return;
     const n = app.comments.find(id) orelse return;
     try notes.sendOne(app, n);
+    app.outgoing_from.replaces = .comment;
 }
 
 /// `<C-p>` in the box: save and post, without the detour through the list.

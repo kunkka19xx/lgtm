@@ -503,11 +503,11 @@ uncommitted work is invisible to git until you lose it.
 | `]t` `[t` | walk the turns, ending at the working tree |
 | `<Space>lt` | list them: what each touched, when, how big, and what you said in between |
 
-The list stays a screenful however long the session runs. The newest few turns
-are always drawn, and so are the mark, `0 original` and the turn you are
-looking at; everything between them collapses into `⋮ 13 turns`. `<CR>` opens a
-fold, and typing anything opens all of them. A filter that skipped folded rows
-would be a filter that lies.
+The list stays short however long the session runs. The newest few turns are
+always drawn with what you said among them, and so are the mark, `0 original`
+and the turn you are looking at; everything between them collapses into
+`⋮ 13 turns`. `<CR>` opens a fold, and typing anything opens all of them. A
+filter that skipped folded rows would be a filter that lies.
 
 Four turns in a row on one file collapse too, as `⣿ 1-4 app.zig ×4`: that is
 one piece of work that took four tries, not four things to read. A run never
@@ -1204,15 +1204,17 @@ For coming back after lunch, or for starting a fresh agent that knows nothing
 about the last one: piped, it is plain text with nothing cut, so
 `lgtm recap > notes.txt` is something you can hand it.
 
-It shows the last session. A gap of four hours starts a new one, and a pull
-request read within four hours of it counts as part of it. `↺ 1` is the
-agent putting a file back to how turn 1 left it.
+It shows the last session. `lgtm` starts a new one when it opens and the last
+turn is over four hours old. A pull request read within four hours after a
+session counts as part of it. `↺ 1` is the agent putting a file back to how
+turn 1 left it.
 
-It knows what went through `lgtm` and nothing else. A prompt typed straight
-into the agent's own pane is not here, and a turn is whatever changed the
-working tree, so your own edits count as one too. Your half is kept in
-`.lgtm/journal.jsonl`, on this machine and out of git. When `lgtm` starts and
-finds it past 256 KB, it keeps the newest 128 KB.
+It knows what you did in `lgtm` and nothing else. A prompt typed straight into
+the agent's own pane is not here, nor is one from the phone, nor a reply on a
+pull request. A turn is whatever changed the working tree, so your own edits
+count as one too. Your half is kept in `.lgtm/journal.jsonl`, on this machine
+and out of git. When `lgtm` starts and finds it past 256 KB, it keeps the
+newest 128 KB.
 
 ### Aliasing git to lgtm
 

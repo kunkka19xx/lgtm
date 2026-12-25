@@ -377,7 +377,7 @@ pub fn showComment(app: *App, path: []const u8, line: u32, body: u16) !void {
             app.file_index = @intCast(fi);
             try app.rebuildRows(.reset);
         }
-        if (gotoNewLine(app, line)) {
+        if (line == 0 or gotoNewLine(app, line)) {
             app.clampScroll(body);
             return;
         }
@@ -393,12 +393,14 @@ pub fn showComment(app: *App, path: []const u8, line: u32, body: u16) !void {
         // rather than being lost or silently pointing at nothing. It stays
         // in the list, where `<C-d>` can clear it out (rule 7: the reader
         // decides when a remark stops mattering, not the tool).
-        if (app.comments.at(path, line)) |n| {
-            if (n.state != .stale) {
-                n.state = .stale;
-                app.comments.dirty = true;
-                notes.saveComments(app);
-            }
+        const n = app.comments.at(path, line) orelse {
+            app.notice.set("{s} is gone", .{path});
+            return;
+        };
+        if (n.state != .stale) {
+            n.state = .stale;
+            app.comments.dirty = true;
+            notes.saveComments(app);
         }
         var key: [32]u8 = undefined;
         app.notice.set("{s} is gone - comment marked stale, {s} in the list deletes it", .{
@@ -408,7 +410,7 @@ pub fn showComment(app: *App, path: []const u8, line: u32, body: u16) !void {
     }
     _ = gotoNewLine(app, line);
     app.clampScroll(body);
-    app.notice.set("{s}:{d} - not in the diff, showing the file", .{ path, line });
+    app.notice.set("{s}:{d} - not in the diff, showing the file", .{ path, @max(line, 1) });
 }
 
 /// Where the cursor goes after a hunk's context is folded away. Its line

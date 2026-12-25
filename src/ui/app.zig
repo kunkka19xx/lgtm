@@ -24,6 +24,7 @@ const event = @import("../core/event.zig");
 const fs_mod = @import("../io/fs.zig");
 const git = @import("../core/git.zig");
 const comments_mod = @import("../core/comments.zig");
+const journal = @import("../core/journal.zig");
 const hunk = @import("../core/hunk.zig");
 const buffer = @import("../text/buffer.zig");
 const binary = @import("../core/binary.zig");
@@ -352,8 +353,8 @@ pub const App = struct {
     /// allocated and reused: it must outlive the frame arena, which is reset
     /// under it, and it is one short line.
     outgoing: std.ArrayList(u8) = .empty,
-    /// The comment `outgoing` hands over, or zero. Taken by the send.
-    outgoing_id: u32 = 0,
+    /// Where `outgoing` came from. Taken by the send.
+    outgoing_from: Origin = .{},
     /// Set by the bridge commands, for the same reason `want_editor` is: the
     /// loop owns the terminal the clipboard sequence goes to and the process
     /// the tmux send spawns.
@@ -417,6 +418,9 @@ pub const App = struct {
     /// thing more: the runs index a Buffer, and this file is not one of the
     /// review's, so it gets its own out of the same arena.
     pub fn openPreview(self: *App, path: []const u8) !void {
+        // Before the arena it points into, or a file that cannot be read leaves
+        // the last one's freed rows on screen.
+        self.preview = null;
         _ = self.preview_arena.reset(.retain_capacity);
         self.preview_buf = null;
         const arena = self.preview_arena.allocator();
@@ -1686,6 +1690,14 @@ pub const App = struct {
 
     // -- the bridge ----------------------------------------------------------
 
+    /// What the journal says about a payload beyond its words.
+    pub const Origin = struct {
+        /// The comment it hands over, or zero.
+        id: u32 = 0,
+        /// See `journal.Event.replaces`.
+        replaces: ?journal.Kind = null,
+    };
+
     /// Where a composed payload is going. The loop performs it; this is the
     /// request, because only the loop owns the terminal and the subprocess.
     pub const Delivery = enum { send, copy };
@@ -1928,7 +1940,7 @@ pub const App = struct {
     /// is not the new one's.
     pub fn startOutgoing(self: *App) void {
         self.outgoing.clearRetainingCapacity();
-        self.outgoing_id = 0;
+        self.outgoing_from = .{};
     }
 
     pub fn keyFor(self: *App, cmd: keymap.Command, mode: event.Mode, buf: []u8) []const u8 {

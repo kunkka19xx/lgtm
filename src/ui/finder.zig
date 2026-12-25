@@ -92,8 +92,7 @@ pub const State = struct {
     /// What a send handed to the clipboard for want of a target. Picking a
     /// pane then finishes that keystroke rather than only preparing the next.
     pending_send: ?[]const u8 = null,
-    /// The comment `pending_send` hands over, or zero.
-    pending_id: u32 = 0,
+    pending_from: App.Origin = .{},
     /// For the loop to point the bridge at: this file does not talk to a
     /// multiplexer, it says what it wants done with one.
     want_target: ?[]const u8 = null,
@@ -248,7 +247,7 @@ pub fn pickPane(app: *App, at: ?u32) void {
     if (app.finder_state.pending_send) |text| {
         app.startOutgoing();
         app.outgoing.appendSlice(app.gpa, text) catch {};
-        app.outgoing_id = app.finder_state.pending_id;
+        app.outgoing_from = app.finder_state.pending_from;
         app.want_send = .send;
     }
     app.finder_state.pending_send = null;
@@ -697,15 +696,15 @@ test "the pane picker lists what it was handed and connects to one" {
 
     // Picking asks the loop for two things at once, which is the point:
     // connect, and deliver what the failed send was carrying.
-    fx.app.finder_state.pending_id = 4;
+    fx.app.finder_state.pending_from = .{ .id = 4, .replaces = .copied };
     pickPane(&fx.app, 0);
     try testing.expectEqualStrings("%7", fx.app.finder_state.want_target.?);
     try testing.expectEqual(App.Delivery.send, fx.app.want_send.?);
     try testing.expectEqualStrings("#3 src/main.zig:12", fx.app.outgoing.items);
-    try testing.expectEqual(@as(u32, 4), fx.app.outgoing_id);
+    try testing.expectEqual(App.Origin{ .id = 4, .replaces = .copied }, fx.app.outgoing_from);
     // The next payload is not that comment.
     fx.app.startOutgoing();
-    try testing.expectEqual(@as(u32, 0), fx.app.outgoing_id);
+    try testing.expectEqual(App.Origin{}, fx.app.outgoing_from);
     try testing.expectEqual(event.Mode.normal, fx.app.mode);
 }
 

@@ -40,6 +40,13 @@ pub const Event = struct {
     turn: u32 = 0,
     /// The comment written, or the one a message handed over.
     id: u32 = 0,
+    /// The file that comment is kept in. Each numbers its own from one, so an id
+    /// means nothing without it.
+    store: []const u8 = "",
+    /// The kind of event this one finishes, when both came of one action: a
+    /// comment saved and sent with one key, or a copy that then found its pane.
+    /// `read` keeps only this one.
+    replaces: ?Kind = null,
     /// The session it belongs to. Empty from a review that has none, such as a
     /// pull request's.
     session: []const u8 = "",
@@ -53,6 +60,11 @@ pub fn write(out: *std.ArrayList(u8), gpa: Allocator, e: Event) Allocator.Error!
     if (e.pr != 0) try out.print(gpa, ",\"pr\":{d}", .{e.pr});
     if (e.turn != 0) try out.print(gpa, ",\"turn\":{d}", .{e.turn});
     if (e.id != 0) try out.print(gpa, ",\"id\":{d}", .{e.id});
+    if (e.store.len > 0) {
+        try out.appendSlice(gpa, ",\"store\":");
+        try json.quote(out, gpa, e.store);
+    }
+    if (e.replaces) |k| try out.print(gpa, ",\"replaces\":\"{t}\"", .{k});
     if (e.session.len > 0) {
         try out.appendSlice(gpa, ",\"session\":");
         try json.quote(out, gpa, e.session);
@@ -81,8 +93,7 @@ pub const Scope = struct {
 };
 
 /// The events in `scope`, oldest first. A line that will not parse is skipped:
-/// a torn write must not cost the reader the rest. An event that hands over the
-/// one before it replaces it, so one thing said is one event.
+/// a torn write must not cost the reader the rest.
 pub fn read(arena: Allocator, bytes: []const u8, scope: Scope) Allocator.Error![]Event {
     var all: std.ArrayList(Event) = .empty;
     var lines = std.mem.splitScalar(u8, bytes, '\n');
@@ -109,12 +120,14 @@ pub fn read(arena: Allocator, bytes: []const u8, scope: Scope) Allocator.Error![
         alive_s = @max(alive_s, e.when_s);
 
         if (e.kind == .edited) {
-            if (editedIn(out.items, e)) |original| {
-                original.text = e.text;
+            if (last(out.items, .comment, e)) |i| {
+                out.items[i].text = e.text;
                 continue;
             }
         }
-        while (out.items.len > 0 and handedOver(out.getLast(), e)) _ = out.pop();
+        if (e.replaces) |kind| {
+            if (last(out.items, kind, e)) |i| _ = out.orderedRemove(i);
+        }
         try out.append(arena, e);
         // Its original was sent, or trimmed away, so the words stand alone.
         if (e.kind == .edited) out.items[out.items.len - 1].kind = .comment;
@@ -135,6 +148,8 @@ fn parse(arena: Allocator, line: []const u8) Allocator.Error!?Event {
         .line = number(u32, line, "\"line\":"),
         .turn = number(u32, line, "\"turn\":"),
         .id = number(u32, line, "\"id\":"),
+        .store = try text(arena, line, "\"store\":"),
+        .replaces = std.meta.stringToEnum(Kind, json.string(line, "\"replaces\":") orelse ""),
         .session = try text(arena, line, "\"session\":"),
         .pr = number(u32, line, "\"pr\":"),
         .text = try text(arena, line, "\"text\":"),
@@ -145,33 +160,20 @@ fn earlier(_: void, a: Event, b: Event) bool {
     return a.when_s < b.when_s;
 }
 
-/// Whether two events come from one review. Each review numbers its comments
-/// from one, so an id means nothing across them.
-fn sameReview(a: Event, b: Event) bool {
-    return a.pr == b.pr and std.mem.eql(u8, a.session, b.session);
-}
-
-fn editedIn(events: []Event, edit: Event) ?*Event {
+/// The newest event of `kind` that `e` is about: the same comment, or for a
+/// copy, which may hold no comment, the same words.
+fn last(events: []const Event, kind: Kind, e: Event) ?usize {
     var i = events.len;
     while (i > 0) {
         i -= 1;
-        const e = &events[i];
-        if (e.kind == .comment and e.id != 0 and e.id == edit.id and
-            sameReview(e.*, edit) and std.mem.eql(u8, e.path, edit.path)) return e;
+        const x = events[i];
+        if (x.kind != kind) continue;
+        if (if (kind == .comment)
+            x.id != 0 and x.id == e.id and std.mem.eql(u8, x.store, e.store)
+        else
+            std.mem.eql(u8, x.text, e.text)) return i;
     }
     return null;
-}
-
-/// Whether `next` is `e` on its way to the agent: a comment saved and sent with
-/// one key, or a copy that then found its pane.
-fn handedOver(e: Event, next: Event) bool {
-    if (!sameReview(e, next)) return false;
-    return switch (e.kind) {
-        .comment => (next.kind == .sent or next.kind == .copied) and
-            e.id != 0 and e.id == next.id and next.when_s - e.when_s <= 2,
-        .copied => next.kind == .sent and next.when_s - e.when_s <= 60 and std.mem.eql(u8, e.text, next.text),
-        else => false,
-    };
 }
 
 fn number(comptime T: type, line: []const u8, key: []const u8) T {
@@ -200,8 +202,8 @@ test "an event reads back as it was written" {
     const arena = arena_state.allocator();
 
     const events = [_]Event{
-        .{ .kind = .comment, .when_s = 100, .path = "src/a \"b\".zig", .line = 47, .id = 5, .session = "100-ab", .pr = 63, .text = "why?\n\t\"path\":\"x\" \\" },
-        .{ .kind = .sent, .when_s = 101, .text = "look at src/a.zig:47" },
+        .{ .kind = .comment, .when_s = 100, .path = "src/a \"b\".zig", .line = 47, .id = 5, .store = ".lgtm/pr-63.jsonl", .session = "100-ab", .pr = 63, .text = "why?\n\t\"path\":\"x\" \\" },
+        .{ .kind = .sent, .when_s = 101, .replaces = .copied, .text = "look at src/a.zig:47" },
         .{ .kind = .restored, .when_s = 102, .path = "src/a.zig", .turn = 3 },
     };
     var out: std.ArrayList(u8) = .empty;
@@ -226,22 +228,42 @@ test "a torn or foreign line costs only itself" {
     try testing.expectEqualStrings("four", got[1].text);
 }
 
-test "one thing said is one event, and two things are two" {
+test "one action is one event, however long it took, and two are two" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const got = try read(arena_state.allocator(),
-        \\{"when":10,"kind":"comment","id":1,"line":9,"path":"a.zig","text":"never backs off"}
-        \\{"when":11,"kind":"copied","id":1,"text":"a.zig:9 never backs off"}
-        \\{"when":15,"kind":"sent","text":"a.zig:9 never backs off"}
-        \\{"when":20,"kind":"comment","id":2,"line":3,"path":"a.zig","text":"why?"}
-        \\{"when":21,"kind":"sent","text":"why? is the build slow"}
-        \\{"when":60,"kind":"sent","id":2,"text":"a.zig:3 why?"}
-        \\{"when":70,"kind":"copied","text":"go on"}
-        \\{"when":900,"kind":"sent","text":"go on"}
+        \\{"when":10,"kind":"comment","id":1,"store":"a","path":"a.zig","text":"saved and sent"}
+        \\{"when":10,"kind":"sent","text":"another pane, in between"}
+        \\{"when":14,"kind":"copied","id":1,"store":"a","replaces":"comment","text":"a.zig:9 saved and sent"}
+        \\{"when":200,"kind":"sent","id":1,"store":"a","replaces":"copied","text":"a.zig:9 saved and sent"}
+        \\{"when":210,"kind":"comment","id":2,"store":"a","path":"a.zig","text":"why?"}
+        \\{"when":211,"kind":"sent","text":"why? is the build slow"}
+        \\{"when":211,"kind":"sent","id":2,"store":"a","text":"sent on its own"}
+        \\{"when":212,"kind":"copied","text":"go on"}
+        \\{"when":213,"kind":"sent","text":"go on"}
         \\
     , .{});
-    try testing.expectEqual(@as(usize, 6), got.len);
-    for (got, [_]Kind{ .sent, .comment, .sent, .sent, .copied, .sent }) |e, kind| try testing.expectEqual(kind, e.kind);
+    const want = [_][]const u8{ "another pane, in between", "a.zig:9 saved and sent", "why?", "why? is the build slow", "sent on its own", "go on", "go on" };
+    try testing.expectEqual(want.len, got.len);
+    for (got, want) |e, words| try testing.expectEqualStrings(words, e.text);
+}
+
+test "an edit sent with one key leaves the send alone" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const got = try read(arena_state.allocator(),
+        \\{"when":10,"kind":"comment","id":1,"store":"a","path":"a.zig","text":"why?"}
+        \\{"when":40,"kind":"edited","id":1,"store":"a","path":"a.zig","text":"why 99?"}
+        \\{"when":40,"kind":"sent","id":1,"store":"a","replaces":"comment","text":"a.zig:9 why 99?"}
+        \\{"when":90,"kind":"edited","id":1,"store":"a","path":"a.zig","text":"why 98?"}
+        \\{"when":90,"kind":"sent","id":1,"store":"a","replaces":"comment","text":"a.zig:9 why 98?"}
+        \\
+    , .{});
+    try testing.expectEqual(@as(usize, 2), got.len);
+    for (got, [_]i64{ 40, 90 }) |e, when| {
+        try testing.expectEqual(Kind.sent, e.kind);
+        try testing.expectEqual(when, e.when_s);
+    }
 }
 
 test "a session keeps its own events, and a later day's review is not one" {
@@ -261,32 +283,21 @@ test "a session keeps its own events, and a later day's review is not one" {
     for (got, [_]i64{ 100, 240, 330, 990 }) |e, when| try testing.expectEqual(when, e.when_s);
 }
 
-test "an edit gives its comment new words, and only that one" {
+test "an edit or a send finds its comment by store, not by number alone" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const got = try read(arena_state.allocator(),
-        \\{"when":10,"kind":"comment","id":1,"path":"a.zig","text":"why?"}
-        \\{"when":20,"kind":"comment","id":1,"pr":63,"path":"a.zig","text":"theirs"}
-        \\{"when":30,"kind":"edited","id":1,"path":"a.zig","text":"why 99?"}
-        \\{"when":40,"kind":"edited","id":7,"path":"a.zig","text":"already sent once"}
+        \\{"when":10,"kind":"comment","id":1,"store":"main","path":"a.zig","text":"why?"}
+        \\{"when":20,"kind":"comment","id":1,"store":"feature","path":"a.zig","text":"other branch"}
+        \\{"when":30,"kind":"edited","id":1,"store":"main","path":"a.zig","text":"why 99?"}
+        \\{"when":40,"kind":"edited","id":7,"store":"main","path":"a.zig","text":"no original"}
+        \\{"when":41,"kind":"sent","id":1,"store":"pr","replaces":"comment","text":"a third review"}
         \\
     , .{});
-    try testing.expectEqual(@as(usize, 3), got.len);
-    for (got, [_][]const u8{ "why 99?", "theirs", "already sent once" }) |e, want| {
-        try testing.expectEqual(Kind.comment, e.kind);
-        try testing.expectEqualStrings(want, e.text);
-    }
-}
-
-test "a send never takes in the comment of another review" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const got = try read(arena_state.allocator(),
-        \\{"when":10,"kind":"comment","id":1,"pr":63,"path":"a.zig","text":"theirs"}
-        \\{"when":11,"kind":"sent","id":1,"session":"5-a","text":"mine"}
-        \\
-    , .{});
-    try testing.expectEqual(@as(usize, 2), got.len);
+    const want = [_][]const u8{ "why 99?", "other branch", "no original", "a third review" };
+    try testing.expectEqual(want.len, got.len);
+    for (got, want) |e, words| try testing.expectEqualStrings(words, e.text);
+    for (got[0..3]) |e| try testing.expectEqual(Kind.comment, e.kind);
 }
 
 test "events written out of order read in order, and no session means the last run" {
