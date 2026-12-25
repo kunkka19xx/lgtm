@@ -21,7 +21,7 @@ same release and stops on a mismatch.
 
 ```sh
 scripts/install.sh --dry-run       # say what it would do, do nothing
-scripts/install.sh --version v0.1.5
+scripts/install.sh --version v0.1.7
 scripts/install.sh --dir /opt/bin
 scripts/install.sh --uninstall
 ```
@@ -1193,7 +1193,7 @@ The agent's turns and what you said about them, on one timeline, newest last:
 ```
  33m ago  turn 1    src/auth.zig  +31 −8  in 3 files
  25m ago  comment   src/auth.zig:47  why drop the null check?
- 23m ago  sent      Please address the review in .lgtm/review-1.md
+ 23m ago  sent      review ready: .lgtm/review-1.md (1 comment)
   5m ago  turn 2    src/auth.zig  +4 −1  ↺ 1
   2m ago  restored  src/auth_test.zig  from turn 1
 
