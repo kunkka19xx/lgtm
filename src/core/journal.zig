@@ -20,6 +20,8 @@ pub const max_bytes: usize = 256 << 10;
 pub const Kind = enum {
     /// A remark written on a line.
     comment,
+    /// New words for an earlier comment. `read` folds it into that one.
+    edited,
     /// Text that reached the agent's input box.
     sent,
     /// Text meant for the agent that only got as far as the clipboard.
@@ -68,7 +70,8 @@ pub fn write(out: *std.ArrayList(u8), gpa: Allocator, e: Event) Allocator.Error!
 
 /// Which events a session's history takes in.
 pub const Scope = struct {
-    /// Empty takes everything.
+    /// Empty when nothing names one: then it is the newest run of events with no
+    /// gap in it, or everything when `gap_s` is zero too.
     session: []const u8 = "",
     start_s: i64 = 0,
     /// When the session was last known to be alive.
@@ -81,41 +84,88 @@ pub const Scope = struct {
 /// a torn write must not cost the reader the rest. An event that hands over the
 /// one before it replaces it, so one thing said is one event.
 pub fn read(arena: Allocator, bytes: []const u8, scope: Scope) Allocator.Error![]Event {
-    var out: std.ArrayList(Event) = .empty;
-    var alive_s = scope.last_s;
+    var all: std.ArrayList(Event) = .empty;
     var lines = std.mem.splitScalar(u8, bytes, '\n');
     while (lines.next()) |line| {
-        if (!std.mem.endsWith(u8, line, "}")) continue;
-        const kind = std.meta.stringToEnum(Kind, json.string(line, "\"kind\":") orelse continue) orelse continue;
-        const when = std.math.cast(i64, json.number(line, "\"when\":") orelse continue) orelse continue;
-        const session = json.string(line, "\"session\":") orelse "";
-        if (scope.session.len > 0) {
-            if (session.len > 0) {
-                if (!std.mem.eql(u8, session, scope.session)) continue;
-            } else if (when < scope.start_s or when -| alive_s >= scope.gap_s) continue;
-        }
-        alive_s = @max(alive_s, when);
+        if (try parse(arena, line)) |e| try all.append(arena, e);
+    }
+    // Two panes can append out of order. Stable, so a tie keeps the file's.
+    std.mem.sort(Event, all.items, {}, earlier);
 
-        const e: Event = .{
-            .kind = kind,
-            .when_s = when,
-            .path = try text(arena, line, "\"path\":"),
-            .line = number(u32, line, "\"line\":"),
-            .turn = number(u32, line, "\"turn\":"),
-            .id = number(u32, line, "\"id\":"),
-            .session = try arena.dupe(u8, session),
-            .pr = number(u32, line, "\"pr\":"),
-            .text = try text(arena, line, "\"text\":"),
-        };
+    var from: usize = 0;
+    if (scope.session.len == 0 and scope.gap_s > 0 and all.items.len > 0) {
+        from = all.items.len - 1;
+        while (from > 0 and all.items[from].when_s - all.items[from - 1].when_s < scope.gap_s) from -= 1;
+    }
+
+    var out: std.ArrayList(Event) = .empty;
+    var alive_s = scope.last_s;
+    for (all.items[from..]) |e| {
+        if (scope.session.len > 0) {
+            if (e.session.len > 0) {
+                if (!std.mem.eql(u8, e.session, scope.session)) continue;
+            } else if (e.when_s < scope.start_s or e.when_s - alive_s >= scope.gap_s) continue;
+        }
+        alive_s = @max(alive_s, e.when_s);
+
+        if (e.kind == .edited) {
+            if (editedIn(out.items, e)) |original| {
+                original.text = e.text;
+                continue;
+            }
+        }
         while (out.items.len > 0 and handedOver(out.getLast(), e)) _ = out.pop();
         try out.append(arena, e);
+        // Its original was sent, or trimmed away, so the words stand alone.
+        if (e.kind == .edited) out.items[out.items.len - 1].kind = .comment;
     }
     return out.items;
+}
+
+fn parse(arena: Allocator, line: []const u8) Allocator.Error!?Event {
+    if (!std.mem.endsWith(u8, line, "}")) return null;
+    const kind = std.meta.stringToEnum(Kind, json.string(line, "\"kind\":") orelse return null) orelse return null;
+    // As milliseconds too, so no sum below can overflow.
+    const when = json.number(line, "\"when\":") orelse return null;
+    if (when > std.math.maxInt(i64) / std.time.ms_per_s) return null;
+    return .{
+        .kind = kind,
+        .when_s = @intCast(when),
+        .path = try text(arena, line, "\"path\":"),
+        .line = number(u32, line, "\"line\":"),
+        .turn = number(u32, line, "\"turn\":"),
+        .id = number(u32, line, "\"id\":"),
+        .session = try text(arena, line, "\"session\":"),
+        .pr = number(u32, line, "\"pr\":"),
+        .text = try text(arena, line, "\"text\":"),
+    };
+}
+
+fn earlier(_: void, a: Event, b: Event) bool {
+    return a.when_s < b.when_s;
+}
+
+/// Whether two events come from one review. Each review numbers its comments
+/// from one, so an id means nothing across them.
+fn sameReview(a: Event, b: Event) bool {
+    return a.pr == b.pr and std.mem.eql(u8, a.session, b.session);
+}
+
+fn editedIn(events: []Event, edit: Event) ?*Event {
+    var i = events.len;
+    while (i > 0) {
+        i -= 1;
+        const e = &events[i];
+        if (e.kind == .comment and e.id != 0 and e.id == edit.id and
+            sameReview(e.*, edit) and std.mem.eql(u8, e.path, edit.path)) return e;
+    }
+    return null;
 }
 
 /// Whether `next` is `e` on its way to the agent: a comment saved and sent with
 /// one key, or a copy that then found its pane.
 fn handedOver(e: Event, next: Event) bool {
+    if (!sameReview(e, next)) return false;
     return switch (e.kind) {
         .comment => (next.kind == .sent or next.kind == .copied) and
             e.id != 0 and e.id == next.id and next.when_s - e.when_s <= 2,
@@ -209,6 +259,49 @@ test "a session keeps its own events, and a later day's review is not one" {
     , .{ .session = "100-a", .start_s = 100, .last_s = 200, .gap_s = 100 });
     try testing.expectEqual(@as(usize, 4), got.len);
     for (got, [_]i64{ 100, 240, 330, 990 }) |e, when| try testing.expectEqual(when, e.when_s);
+}
+
+test "an edit gives its comment new words, and only that one" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const got = try read(arena_state.allocator(),
+        \\{"when":10,"kind":"comment","id":1,"path":"a.zig","text":"why?"}
+        \\{"when":20,"kind":"comment","id":1,"pr":63,"path":"a.zig","text":"theirs"}
+        \\{"when":30,"kind":"edited","id":1,"path":"a.zig","text":"why 99?"}
+        \\{"when":40,"kind":"edited","id":7,"path":"a.zig","text":"already sent once"}
+        \\
+    , .{});
+    try testing.expectEqual(@as(usize, 3), got.len);
+    for (got, [_][]const u8{ "why 99?", "theirs", "already sent once" }) |e, want| {
+        try testing.expectEqual(Kind.comment, e.kind);
+        try testing.expectEqualStrings(want, e.text);
+    }
+}
+
+test "a send never takes in the comment of another review" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const got = try read(arena_state.allocator(),
+        \\{"when":10,"kind":"comment","id":1,"pr":63,"path":"a.zig","text":"theirs"}
+        \\{"when":11,"kind":"sent","id":1,"session":"5-a","text":"mine"}
+        \\
+    , .{});
+    try testing.expectEqual(@as(usize, 2), got.len);
+}
+
+test "events written out of order read in order, and no session means the last run" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const log =
+        \\{"when":10,"kind":"sent","pr":63,"text":"days ago"}
+        \\{"when":560,"kind":"sent","pr":63,"text":"c"}
+        \\{"when":500,"kind":"sent","pr":63,"text":"a"}
+        \\{"when":500,"kind":"sent","pr":63,"text":"b"}
+        \\
+    ;
+    const got = try read(arena_state.allocator(), log, .{ .gap_s = 100 });
+    try testing.expectEqual(@as(usize, 3), got.len);
+    for (got, [_][]const u8{ "a", "b", "c" }) |e, want| try testing.expectEqualStrings(want, e.text);
 }
 
 test "trimming keeps the newest whole lines" {

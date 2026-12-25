@@ -543,6 +543,7 @@ fn deliver(
                     if (how == .send) recap.record(app, .{ .kind = .copied, .id = id, .text = text });
                 } else |_| {}
                 if (offerPanes(app, br, cx, text)) {
+                    app.finder_state.pending_id = id;
                     app.notice.set("no {s} found - copied, and pick one below", .{i18n.word(br.unit())});
                     return;
                 }

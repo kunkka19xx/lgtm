@@ -220,7 +220,7 @@ pub fn openBox(app: *App, kind: app_mod.ComposeFor, to: App.Delivery, seed: []co
     // Whatever the last send left behind. Nothing reads it until `want_send`
     // is set and every path that sets it fills the buffer first, but a box
     // opening over a stale payload is one fewer thing to have to know.
-    app.outgoing.clearRetainingCapacity();
+    app.startOutgoing();
     app.compose.start(seed);
     app.preset_index = null;
     app.mode = .note_input;
@@ -323,7 +323,7 @@ pub fn sendOne(app: *App, n: *comments_mod.Comment) !void {
     app.comments.dirty = true;
     saveComments(app);
 
-    app.outgoing.clearRetainingCapacity();
+    app.startOutgoing();
     try app.outgoing.appendSlice(app.gpa, line);
     app.outgoing_id = n.id;
     app.want_send = .send;
@@ -518,7 +518,7 @@ pub fn submitReview(app: *App) !void {
     var theirs_buf: [16]u8 = undefined;
     const total = written.total();
     const count = std.fmt.bufPrint(&count_buf, "{d}", .{total}) catch "?";
-    app.outgoing.clearRetainingCapacity();
+    app.startOutgoing();
     // Two sentences: a single total would say the reviewers' asks are all
     // the reader's own.
     if (written.theirs > 0) {

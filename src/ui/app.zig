@@ -1924,6 +1924,13 @@ pub const App = struct {
         return true;
     }
 
+    /// Empties `outgoing` for a new payload. The comment the last one handed over
+    /// is not the new one's.
+    pub fn startOutgoing(self: *App) void {
+        self.outgoing.clearRetainingCapacity();
+        self.outgoing_id = 0;
+    }
+
     pub fn keyFor(self: *App, cmd: keymap.Command, mode: event.Mode, buf: []u8) []const u8 {
         return keytext.firstKeyFor(self.km.bindings, cmd, mode, buf);
     }

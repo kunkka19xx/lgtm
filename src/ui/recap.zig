@@ -184,7 +184,10 @@ fn drawTurn(arena: Allocator, w: *std.Io.Writer, x: timeline.Turn, room: u16, op
     if (x.files > 1) tail = try i18n.allocPrint(arena, "  in {d} files", .{x.files});
     if (x.reverted) tail = try std.fmt.allocPrint(arena, "{s}  {s} {d}", .{ tail, opts.glyphs.revert_mark, x.reverted_to });
 
-    const fixed = gap + wrap.columns(added, metrics) + 1 + wrap.columns(removed, metrics) + wrap.columns(tail, metrics);
+    const counts = gap + wrap.columns(added, metrics) + 1 + wrap.columns(removed, metrics);
+    if (counts + wrap.columns(tail, metrics) > room) tail = "";
+    if (counts > room) return paint(w, opts.colour, t.path, try path_mod.elideFront(arena, x.path, room, opts.glyphs.ellipsis, metrics));
+    const fixed = counts + wrap.columns(tail, metrics);
     try paint(w, opts.colour, t.path, try path_mod.elideFront(arena, x.path, room -| fixed, opts.glyphs.ellipsis, metrics));
     try w.splatByteAll(' ', gap);
     try paint(w, opts.colour, t.added_count, added);
@@ -195,7 +198,7 @@ fn drawTurn(arena: Allocator, w: *std.Io.Writer, x: timeline.Turn, room: u16, op
 
 pub fn verb(kind: journal.Kind) []const u8 {
     return switch (kind) {
-        .comment => i18n.t("comment"),
+        .comment, .edited => i18n.t("comment"),
         .sent => i18n.t("sent"),
         .copied => i18n.t("copied"),
         .restored => i18n.t("restored"),
@@ -294,7 +297,7 @@ test "no line is wider than the terminal, and a pipe gets every word" {
         .{ .kind = .comment, .when_s = 9_000, .path = "src/a/very/deep/directory/tree/auth.zig", .line = 1200, .pr = 63, .text = long },
         .{ .kind = .sent, .when_s = 9_500, .text = long },
     };
-    for ([_]u16{ 40, 60, 80 }) |cols| {
+    for ([_]u16{ 24, 30, 40, 60, 80 }) |cols| {
         var opts = test_opts;
         opts.cols = cols;
         var lines = std.mem.splitScalar(u8, try drawn(arena.allocator(), test_turns, events, opts), '\n');

@@ -91,12 +91,13 @@ pub fn writeStateFile(io: Io, path: []const u8, bytes: []const u8) WriteError!vo
 }
 
 /// Adds a line to a file in `.lgtm/`, creating it. Locked, because two panes on
-/// one repository append to the same one.
+/// one repository append to the same one, and private, because it holds what the
+/// reader wrote.
 pub fn appendStateLine(io: Io, path: []const u8, bytes: []const u8) !void {
     std.debug.assert(std.mem.startsWith(u8, path, state_dir ++ "/"));
 
     try ensureStateDir(io);
-    try append(io, path, bytes, .default_file, .lines);
+    try append(io, path, bytes, .fromMode(0o600), .lines);
 }
 
 /// Cuts a file in `.lgtm/` that has passed `max` down to what `keep` returns,
