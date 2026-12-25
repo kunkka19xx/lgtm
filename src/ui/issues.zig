@@ -86,7 +86,7 @@ pub fn pick(app: *App, at: ?u32) Allocator.Error!void {
     const r = app.issue_rows.items[i];
 
     var num: [10]u8 = undefined;
-    app.outgoing.clearRetainingCapacity();
+    app.startOutgoing();
     try template.render(app.gpa, &app.outgoing, app.templates.ref_issue, &.{
         .{ .name = "number", .value = std.fmt.bufPrint(&num, "{d}", .{r.number}) catch "" },
         .{ .name = "title", .value = r.title },

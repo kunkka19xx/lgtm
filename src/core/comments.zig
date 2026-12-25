@@ -28,6 +28,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const anchor = @import("anchor.zig");
+const json = @import("json.zig");
 
 /// Where a comment is in its life.
 ///
@@ -582,7 +583,7 @@ pub fn write(out: *std.ArrayList(u8), gpa: Allocator, store: *const Store) Alloc
         try out.appendSlice(gpa, ",\"state\":\"");
         try out.appendSlice(gpa, n.state.name());
         try out.appendSlice(gpa, "\",\"path\":");
-        try quoteJson(out, gpa, n.path);
+        try json.quote(out, gpa, n.path);
         if (n.about_removed) try out.appendSlice(gpa, ",\"removed\":true");
         if (n.span > 1) {
             try out.appendSlice(gpa, ",\"span\":");
@@ -590,9 +591,9 @@ pub fn write(out: *std.ArrayList(u8), gpa: Allocator, store: *const Store) Alloc
         }
         if (n.posted) try out.appendSlice(gpa, ",\"posted\":true");
         try out.appendSlice(gpa, ",\"anchor\":");
-        try quoteJson(out, gpa, n.anchor);
+        try json.quote(out, gpa, n.anchor);
         try out.appendSlice(gpa, ",\"body\":");
-        try quoteJson(out, gpa, n.body);
+        try json.quote(out, gpa, n.body);
         try out.appendSlice(gpa, "}\n");
     }
 }
@@ -604,17 +605,17 @@ pub fn read(store: *Store, text: []const u8) Allocator.Error!void {
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
-        const id = field(line, "\"id\":") orelse continue;
-        const ln = field(line, "\"line\":") orelse continue;
-        const path = string(line, "\"path\":") orelse continue;
-        const body = string(line, "\"body\":") orelse continue;
+        const id = json.number(line, "\"id\":") orelse continue;
+        const ln = json.number(line, "\"line\":") orelse continue;
+        const path = json.string(line, "\"path\":") orelse continue;
+        const body = json.string(line, "\"body\":") orelse continue;
 
         var buf_path: [4096]u8 = undefined;
         var buf_body: [8192]u8 = undefined;
         var buf_anchor: [4096]u8 = undefined;
-        const p = unquote(&buf_path, path);
-        const b = unquote(&buf_body, body);
-        const a = if (string(line, "\"anchor\":")) |raw| unquote(&buf_anchor, raw) else "";
+        const p = json.unquote(&buf_path, path);
+        const b = json.unquote(&buf_body, body);
+        const a = if (json.string(line, "\"anchor\":")) |raw| json.unquote(&buf_anchor, raw) else "";
 
         const removed = std.mem.indexOf(u8, line, "\"removed\":true") != null;
         const new_id = try store.addFull(p, @intCast(ln), b, a, removed, 1);
@@ -623,75 +624,10 @@ pub fn read(store: *Store, text: []const u8) Allocator.Error!void {
         if (std.mem.indexOf(u8, line, "\"state\":\"sent\"") != null) n.state = .sent;
         if (std.mem.indexOf(u8, line, "\"state\":\"stale\"") != null) n.state = .stale;
         n.posted = std.mem.indexOf(u8, line, "\"posted\":true") != null;
-        if (field(line, "\"span\":")) |sp| n.span = @max(1, @as(u32, @intCast(sp)));
+        if (json.number(line, "\"span\":")) |sp| n.span = @max(1, @as(u32, @intCast(sp)));
         if (store.next_id <= n.id) store.next_id = n.id + 1;
     }
     store.dirty = false;
-}
-
-/// A JSON string literal. Shared with `core/gh.zig`, which builds a review
-/// out of the same bytes this stores.
-pub fn quoteJson(out: *std.ArrayList(u8), gpa: Allocator, text: []const u8) Allocator.Error!void {
-    try out.append(gpa, '"');
-    for (text) |ch| switch (ch) {
-        '"' => try out.appendSlice(gpa, "\\\""),
-        '\\' => try out.appendSlice(gpa, "\\\\"),
-        '\n' => try out.appendSlice(gpa, "\\n"),
-        '\r' => try out.appendSlice(gpa, "\\r"),
-        '\t' => try out.appendSlice(gpa, "\\t"),
-        else => try out.append(gpa, ch),
-    };
-    try out.append(gpa, '"');
-}
-
-/// The raw, still-escaped bytes between the quotes after `key`.
-fn string(line: []const u8, key: []const u8) ?[]const u8 {
-    const at = std.mem.indexOf(u8, line, key) orelse return null;
-    var i = at + key.len;
-    if (i >= line.len or line[i] != '"') return null;
-    i += 1;
-    const from = i;
-    while (i < line.len) : (i += 1) {
-        if (line[i] == '\\') {
-            i += 1;
-            continue;
-        }
-        if (line[i] == '"') return line[from..i];
-    }
-    return null;
-}
-
-fn unquote(buf: []u8, text: []const u8) []const u8 {
-    var n: usize = 0;
-    var i: usize = 0;
-    while (i < text.len and n < buf.len) : (i += 1) {
-        if (text[i] != '\\' or i + 1 >= text.len) {
-            buf[n] = text[i];
-            n += 1;
-            continue;
-        }
-        i += 1;
-        buf[n] = switch (text[i]) {
-            'n' => '\n',
-            'r' => '\r',
-            't' => '\t',
-            else => text[i],
-        };
-        n += 1;
-    }
-    return buf[0..n];
-}
-
-fn field(line: []const u8, key: []const u8) ?u64 {
-    const at = std.mem.indexOf(u8, line, key) orelse return null;
-    var i = at + key.len;
-    var v: u64 = 0;
-    var any = false;
-    while (i < line.len and line[i] >= '0' and line[i] <= '9') : (i += 1) {
-        v = v * 10 + (line[i] - '0');
-        any = true;
-    }
-    return if (any) v else null;
 }
 
 const testing = std.testing;

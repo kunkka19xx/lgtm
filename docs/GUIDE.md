@@ -501,17 +501,23 @@ uncommitted work is invisible to git until you lose it.
 | | |
 |---|---|
 | `]t` `[t` | walk the turns, ending at the working tree |
-| `<Space>lt` | list them: what each touched, when, how big |
+| `<Space>lt` | list them: what each touched, when, how big, and what you said in between |
 
-The list stays a screenful however long the session runs. The newest few turns
-are always drawn, and so are the mark, `0 original` and the turn you are
-looking at; everything between them collapses into `⋮ 13 turns`. `<CR>` opens a
-fold, and typing anything opens all of them. A filter that skipped folded rows
-would be a filter that lies.
+The list stays short however long the session runs. The newest few turns are
+always drawn with what you said among them, and so are the mark, `0 original`
+and the turn you are looking at; everything between them collapses into
+`⋮ 13 turns`. `<CR>` opens a fold, and typing anything opens all of them. A
+filter that skipped folded rows would be a filter that lies.
 
 Four turns in a row on one file collapse too, as `⣿ 1-4 app.zig ×4`: that is
 one piece of work that took four tries, not four things to read. A run never
 folds across a row that has something of its own to say.
+
+Your own half sits between the turns it happened between: a comment, a message
+that reached the agent, a restore. `<CR>` on a comment goes to the code it is
+about, wherever that has moved to, and the filter reaches the words as well as
+the file. Remarks on a pull request stay out of it, because their lines are not
+these. [`lgtm recap`](#what-happened-this-session) prints the same history.
 
 Two markers earn their place:
 
@@ -907,6 +913,7 @@ review with its own `.gitignore`:
 | `.lgtm/branch-NAME.jsonl` | your comments on that branch's working tree |
 | `.lgtm/pr-N.jsonl` | your comments on pull request N |
 | `.lgtm/review-N.md` | what `<C-s>` wrote |
+| `.lgtm/journal.jsonl` | what you wrote, sent and restored, for `lgtm recap` |
 | `.lgtm/state.json` | the session, the turn count, where you read to |
 | `.lgtm/config.toml` | this repository's settings, if you commit one |
 
@@ -1107,10 +1114,10 @@ arguments exactly as typed, and `lgtm` exits with git's exit code. The terminal
 is git's while it runs, so a pager still pages, a prompt still prompts, commit
 still opens your editor, and the colours are git's own.
 
-The words `lgtm` answers itself are `diff`, `status`, `risk`, `themes`, `help`
-and `version`. Six, and the list grows only where the answer here is better
-than the answer there - or, as with `risk`, where there is no answer there at
-all. `lgtm git <command>` reaches past them.
+The words `lgtm` answers itself are `diff`, `status`, `risk`, `recap`,
+`themes`, `serve`, `agent`, `help` and `version`. The list grows only where the
+answer here is better than the answer there - or, as with `risk` and `recap`,
+where there is no answer there at all. `lgtm git <command>` reaches past them.
 
 `lgtm diff` is the review this tool opens with no word at all, and it takes
 refs the way git writes them: `lgtm diff main`, `lgtm diff main HEAD`,
@@ -1175,6 +1182,40 @@ inventing them, which is the side to err on.
 Inside the pane this is the same scan `]w` walks, so a finding printed here is
 a place you can go and read.
 
+### What happened this session
+
+```
+lgtm recap
+```
+
+The agent's turns and what you said about them, on one timeline, newest last:
+
+```
+ 33m ago  turn 1    src/auth.zig  +31 −8  in 3 files
+ 25m ago  comment   src/auth.zig:47  why drop the null check?
+ 23m ago  sent      Please address the review in .lgtm/review-1.md
+  5m ago  turn 2    src/auth.zig  +4 −1  ↺ 1
+  2m ago  restored  src/auth_test.zig  from turn 1
+
+ turns: 2, from you: 3
+```
+
+For coming back after lunch, or for starting a fresh agent that knows nothing
+about the last one: piped, it is plain text with nothing cut, so
+`lgtm recap > notes.txt` is something you can hand it.
+
+It shows the last session. `lgtm` starts a new one when it opens and the last
+turn is over four hours old. A pull request read within four hours after a
+session counts as part of it. `↺ 1` is the agent putting a file back to how
+turn 1 left it.
+
+It knows what you did in `lgtm` and nothing else. A prompt typed straight into
+the agent's own pane is not here, nor is one from the phone, nor a reply on a
+pull request. A turn is whatever changed the working tree, so your own edits
+count as one too. Your half is kept in `.lgtm/journal.jsonl`, on this machine
+and out of git. When `lgtm` starts and finds it past 256 KB, it keeps the
+newest 128 KB.
+
 ### Aliasing git to lgtm
 
 ```sh
@@ -1193,6 +1234,7 @@ is the handful of questions `lgtm` answers better:
 | `git status` | the table, with counts and ages |
 | `git status -s`, `git status --porcelain` | git's, unchanged |
 | `git risk` | what the change did to the tests |
+| `git recap` | what happened this session |
 | `git help rebase` | git's man page |
 | `git add -p`, everything else | git's, unchanged |
 

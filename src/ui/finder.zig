@@ -92,6 +92,7 @@ pub const State = struct {
     /// What a send handed to the clipboard for want of a target. Picking a
     /// pane then finishes that keystroke rather than only preparing the next.
     pending_send: ?[]const u8 = null,
+    pending_from: App.Origin = .{},
     /// For the loop to point the bridge at: this file does not talk to a
     /// multiplexer, it says what it wants done with one.
     want_target: ?[]const u8 = null,
@@ -244,8 +245,9 @@ pub fn pickPane(app: *App, at: ?u32) void {
     // The payload has to leave the pick arena before `closeFiles` resets
     // it, and `outgoing` is the buffer the loop reads a send from.
     if (app.finder_state.pending_send) |text| {
-        app.outgoing.clearRetainingCapacity();
+        app.startOutgoing();
         app.outgoing.appendSlice(app.gpa, text) catch {};
+        app.outgoing_from = app.finder_state.pending_from;
         app.want_send = .send;
     }
     app.finder_state.pending_send = null;
@@ -442,27 +444,7 @@ pub fn feedFiles(app: *App, key: event.Key, body: u16) !void {
             if (app.files_purpose == .panes) return pickPane(app, picked);
             if (app.files_purpose == .prs) return pr_mod.pickPr(app, picked);
             if (app.files_purpose == .issues) return issues_mod.pick(app, picked);
-            if (app.files_purpose == .turns) {
-                const i = picked orelse {
-                    closeFiles(app);
-                    return;
-                };
-                const want: u32 = if (i < app.turns.rows.items.len)
-                    app.turns.rows.items[i]
-                else
-                    std.math.maxInt(u32);
-                // Opening the fold shows what it hid rather than opening a
-                // turn: a summary that cannot be opened is a wall, and the
-                // reader is still choosing.
-                if (want == turns_mod.elided_row or want == turns_mod.run_row) {
-                    app.turns.expanded = true;
-                    turns_mod.rebuildTurns(app);
-                    return;
-                }
-                closeFiles(app);
-                try turns_mod.showTurnNumber(app, want, body);
-                return;
-            }
+            if (app.files_purpose == .turns) return turns_mod.openRow(app, picked, body);
             if (app.files_purpose == .comments) {
                 const i = picked orelse {
                     closeFiles(app);
@@ -714,10 +696,15 @@ test "the pane picker lists what it was handed and connects to one" {
 
     // Picking asks the loop for two things at once, which is the point:
     // connect, and deliver what the failed send was carrying.
+    fx.app.finder_state.pending_from = .{ .id = 4, .replaces = .copied };
     pickPane(&fx.app, 0);
     try testing.expectEqualStrings("%7", fx.app.finder_state.want_target.?);
     try testing.expectEqual(App.Delivery.send, fx.app.want_send.?);
     try testing.expectEqualStrings("#3 src/main.zig:12", fx.app.outgoing.items);
+    try testing.expectEqual(App.Origin{ .id = 4, .replaces = .copied }, fx.app.outgoing_from);
+    // The next payload is not that comment.
+    fx.app.startOutgoing();
+    try testing.expectEqual(App.Origin{}, fx.app.outgoing_from);
     try testing.expectEqual(event.Mode.normal, fx.app.mode);
 }
 

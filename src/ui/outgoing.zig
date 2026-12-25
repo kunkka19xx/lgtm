@@ -18,6 +18,7 @@ const hunk = @import("../core/hunk.zig");
 const keytext = @import("keytext.zig");
 const keymap = @import("keymap.zig");
 const notes = @import("notes.zig");
+const recap = @import("recap.zig");
 const pr_mod = @import("pr.zig");
 const thread_mod = @import("thread.zig");
 const render = @import("render.zig");
@@ -196,12 +197,20 @@ pub fn saveComposedComment(app: *App, body: u16) !?u32 {
 fn storeComposed(app: *App, what: app_mod.ComposeFor, raw: []const u8) !u32 {
     return switch (what) {
         .edit => |id| blk: {
+            // What the agent was given stays as it was given, so new words after
+            // that are a new comment to the journal.
+            const sent = if (app.comments.find(id)) |n| n.state == .sent else false;
             try app.comments.edit(id, raw);
+            if (app.comments.find(id)) |n| recap.record(app, .{ .kind = if (sent) .comment else .edited, .id = id, .path = n.path, .line = n.line, .text = raw });
             break :blk id;
         },
         // The line's text goes with the note, so a restart can find it again
         // when the file moved underneath.
-        .fresh => |at| try app.comments.addFull(at.path, at.line, raw, notes.textOfNewLine(app, at.line), at.deleted, at.span),
+        .fresh => |at| blk: {
+            const id = try app.comments.addFull(at.path, at.line, raw, notes.textOfNewLine(app, at.line), at.deleted, at.span);
+            recap.record(app, .{ .kind = .comment, .id = id, .path = at.path, .line = at.line, .text = raw });
+            break :blk id;
+        },
         else => 0,
     };
 }
@@ -219,6 +228,7 @@ pub fn composeSendNow(app: *App, body: u16) !void {
     const id = try saveComposedComment(app, body) orelse return;
     const n = app.comments.find(id) orelse return;
     try notes.sendOne(app, n);
+    app.outgoing_from.replaces = .comment;
 }
 
 /// `<C-p>` in the box: save and post, without the detour through the list.
@@ -263,7 +273,7 @@ pub fn composeSubmit(app: *App, body: u16) !void {
                 });
         },
         .agent, .view => {
-            app.outgoing.clearRetainingCapacity();
+            app.startOutgoing();
             try app.outgoing.appendSlice(app.gpa, line);
             app.want_send = how;
             app.clampScroll(body);
@@ -318,7 +328,7 @@ pub fn buildPayload(app: *App, how: App.Delivery, what: App.What) Allocator.Erro
         return;
     };
 
-    app.outgoing.clearRetainingCapacity();
+    app.startOutgoing();
     switch (what) {
         .ref => try refText(app, &app.outgoing, r),
         .ref_lines => {
@@ -383,7 +393,7 @@ pub fn openCompose(app: *App, how: App.Delivery, what: App.What) Allocator.Error
     // is a thing to want there - having to make a change first before the
     // tool would let you type is the tail wagging the dog.
     if (app.current() == null) {
-        app.outgoing.clearRetainingCapacity();
+        app.startOutgoing();
         app.want_send = null;
         app.compose_to = how;
         app.compose.start("");
@@ -659,7 +669,7 @@ pub fn copyBinding(app: *App) Allocator.Error!void {
     // binding only `top` would be half a remap with nothing to say so.
     const cmds = rows[app.help.index].cmds;
 
-    app.outgoing.clearRetainingCapacity();
+    app.startOutgoing();
     for (cmds, 0..) |cmd, i| {
         // Compose rows are drawn in the normal-mode popup but their keys are
         // live in the box, so the row's mode is not always theirs.
@@ -699,7 +709,7 @@ pub fn yank(app: *App, extent: App.Extent) Allocator.Error!void {
     const lo = if (sel) |s| s.lo else app.vp.cursor;
     const hi = if (sel) |s| s.hi else app.vp.cursor;
 
-    app.outgoing.clearRetainingCapacity();
+    app.startOutgoing();
     var rows: u32 = 0;
     var row = lo;
     while (row <= hi) : (row += 1) {

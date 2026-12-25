@@ -32,6 +32,7 @@ const app_mod = @import("app.zig");
 const thread_mod = @import("thread.zig");
 const turns_mod = @import("turns.zig");
 const pr_mod = @import("pr.zig");
+const recap = @import("recap.zig");
 const finder_mod = @import("finder.zig");
 const App = app_mod.App;
 const outgoing = @import("outgoing.zig");
@@ -228,6 +229,7 @@ pub fn run(gpa: Allocator, io: std.Io, environ: *std.process.Environ.Map, opts: 
     // a `.lgtm/` left behind by a version that did not write the ignore; a no-op
     // in a repo lgtm has never written to.
     fs.ensureSelfIgnore(io);
+    recap.trim(gpa, io);
     // Notes outlive the process: the whole point of `.lgtm/` is that killing
     // the pane costs scroll position and nothing else.
     app.pr.number = opts.pr;
@@ -511,6 +513,8 @@ fn deliver(
     how: App.Delivery,
     saved: *SavedTarget,
 ) !void {
+    var from = app.outgoing_from;
+    app.outgoing_from = .{};
     const text = outgoing.payload(app);
     if (text.len == 0) return;
 
@@ -535,8 +539,14 @@ fn deliver(
             // The clipboard first, always. Whatever happens to the picker, the
             // reader's text must not be the thing that goes missing.
             error.NoTarget => {
-                _ = br.copyText(cx, text) catch {};
+                if (br.copyText(cx, text)) |_| {
+                    if (how == .send) {
+                        recap.record(app, .{ .kind = .copied, .id = from.id, .replaces = from.replaces, .text = text });
+                        from.replaces = .copied;
+                    }
+                } else |_| {}
                 if (offerPanes(app, br, cx, text)) {
+                    app.finder_state.pending_from = from;
                     app.notice.set("no {s} found - copied, and pick one below", .{i18n.word(br.unit())});
                     return;
                 }
@@ -565,11 +575,15 @@ fn deliver(
                 saved.set(pane);
             }
             app.notice.set("sent to {s}", .{pane});
+            recap.record(app, .{ .kind = .sent, .id = from.id, .replaces = from.replaces, .text = text });
         },
-        .copied => |why| if (why) |reason|
-            app.notice.set("{s}: copied to the clipboard instead", .{i18n.word(reason)})
-        else
-            app.notice.set("copied to the clipboard", .{}),
+        .copied => |why| {
+            if (why) |reason|
+                app.notice.set("{s}: copied to the clipboard instead", .{i18n.word(reason)})
+            else
+                app.notice.set("copied to the clipboard", .{});
+            if (how == .send) recap.record(app, .{ .kind = .copied, .id = from.id, .replaces = from.replaces, .text = text });
+        },
     }
 }
 

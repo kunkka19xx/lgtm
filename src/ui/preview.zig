@@ -168,6 +168,12 @@ pub fn styled(w: *std.Io.Writer, style: Style, text: []const u8) std.Io.Writer.E
     try w.writeAll("\x1b[0m");
 }
 
+/// `styled`, unless colour is off. Empty text is padding and gets no escapes.
+pub fn paint(w: *std.Io.Writer, colour_on: bool, style: Style, text: []const u8) std.Io.Writer.Error!void {
+    if (!colour_on or text.len == 0) return w.writeAll(text);
+    return styled(w, style, text);
+}
+
 /// A `Style` as one SGR sequence. Resets first, so no row inherits the
 /// previous one's attributes - a preview whose colours depend on what was
 /// printed above it is not a preview.

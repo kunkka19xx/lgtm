@@ -14,6 +14,7 @@ pub const loop = @import("ui/loop.zig");
 pub const splash = @import("ui/splash.zig");
 pub const status = @import("ui/status.zig");
 pub const risk = @import("ui/risk.zig");
+pub const recap = @import("ui/recap.zig");
 pub const serve = @import("serve/serve.zig");
 const pty = @import("io/pty.zig");
 const metrics = lib.metrics;
@@ -26,6 +27,7 @@ const usage =
     \\       lgtm diff [a] [b]        the same, against a ref or between two
     \\       lgtm status [options]    what changed, as a table
     \\       lgtm risk [options]      what the change did to the tests
+    \\       lgtm recap               this session: the agent's turns and your remarks
     \\       lgtm themes              draw every bundled theme
     \\       lgtm serve [options]     every agent on this machine, to a paired phone
     \\       lgtm agent [options] <cmd>  run the agent here, for lgtm serve to find
@@ -64,11 +66,11 @@ const usage =
 /// tool that answered it by writing a config file into a directory with no
 /// repository in it would be worse than no tool. Writing that config is
 /// `--init`, which is the spelling it has always had.
-const Verb = enum { status, diff, risk, themes, serve, agent, help, version };
+const Verb = enum { status, diff, risk, recap, themes, serve, agent, help, version };
 
 /// Which of them was asked for. `help` and `version` are not here: they beat
 /// every other word, so they are answered where they are read.
-const Command = enum { review, status, risk, init, themes, serve, agent };
+const Command = enum { review, status, risk, recap, init, themes, serve, agent };
 
 /// A panic still says what went wrong; what this drops in a release build is
 /// the stack trace under it, and with it the DWARF reader, the inflate for
@@ -345,12 +347,32 @@ pub fn main(init: std.process.Init) !void {
         cfg.cfg.theme_name = found.name;
     }
 
+    // What the commands that print and exit draw for; a pipe has no width.
+    const term = tty.stdoutIsTerminal(io);
+    const cols = if (term) tty.stdoutColumns() else null;
+
     // After the theme is resolved, so `lgtm -v --theme <name>` prints in the
     // theme it names and the icon set the config asked for: the banner is the
     // empty screen, and it should look like the one this run would draw.
     if (want_version) {
-        const term = tty.stdoutIsTerminal(io);
-        try splash.writeBanner(w, cfg.cfg.theme, glyphs, term, if (term) tty.stdoutColumns() else null);
+        try splash.writeBanner(w, cfg.cfg.theme, glyphs, term, cols);
+        try w.flush();
+        return;
+    }
+    lib.i18n.lang = cfg.cfg.ui.language;
+
+    if (cmd == .recap) {
+        if (want_pr or base != null or target != null) {
+            try w.print("lgtm: recap is about this session, and takes no refs\n\n{s}", .{usage});
+            try w.flush();
+            return;
+        }
+        try recap.run(gpa, io, w, .{
+            .theme = cfg.cfg.theme,
+            .glyphs = glyphs,
+            .colour = term,
+            .cols = cols,
+        });
         try w.flush();
         return;
     }
@@ -401,13 +423,11 @@ pub fn main(init: std.process.Init) !void {
     // rather than the working tree. No terminal is touched: this prints and
     // exits.
     if (cmd == .risk) {
-        lib.i18n.lang = cfg.cfg.ui.language;
-        const term = tty.stdoutIsTerminal(io);
         const code = try risk.run(gpa, io, w, .{
             .theme = cfg.cfg.theme,
             .glyphs = glyphs,
             .colour = term,
-            .cols = if (term) tty.stdoutColumns() else null,
+            .cols = cols,
             .base = base orelse "HEAD",
             .target = target,
             .ignore = cfg.cfg.ignore,
@@ -421,13 +441,11 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (cmd == .status) {
-        lib.i18n.lang = cfg.cfg.ui.language;
-        const term = tty.stdoutIsTerminal(io);
         try status.run(gpa, io, w, .{
             .theme = cfg.cfg.theme,
             .glyphs = glyphs,
             .colour = term,
-            .cols = if (term) tty.stdoutColumns() else null,
+            .cols = cols,
             .tree = term,
             .header = term,
             .base = base orelse "HEAD",
@@ -720,5 +738,6 @@ test {
     _ = app;
     _ = status;
     _ = risk;
+    _ = recap;
     _ = serve;
 }

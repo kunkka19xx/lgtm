@@ -15,7 +15,7 @@ const git = @import("../core/git.zig");
 const fs = @import("../io/fs.zig");
 const i18n = @import("../i18n/i18n.zig");
 const path_mod = @import("path.zig");
-const preview = @import("preview.zig");
+const paint = @import("preview.zig").paint;
 const theme_mod = @import("theme.zig");
 // For `ago` only: "27m ago" is spelled once, in the comment thread.
 const thread = @import("thread.zig");
@@ -110,7 +110,7 @@ pub fn run(gpa: Allocator, io: std.Io, w: *std.Io.Writer, opts_in: Options) Erro
     const arena = arena_state.allocator();
 
     var opts = opts_in;
-    opts.now = nowSeconds(io);
+    opts.now = std.Io.Timestamp.now(io, .real).toSeconds();
 
     // The same two calls `ui/review.zig` makes: two refs have nothing
     // untracked between them, and a working tree does.
@@ -208,10 +208,6 @@ fn mtime(io: std.Io, f: *const diff.FileDiff) ?i64 {
     return @intCast(@divFloor(meta.mtime_ns, std.time.ns_per_s));
 }
 
-fn nowSeconds(io: std.Io) i64 {
-    return @intCast(@divFloor(std.Io.Timestamp.now(io, .real).toNanoseconds(), std.time.ns_per_s));
-}
-
 /// The table, then the totals under it.
 pub fn draw(arena: Allocator, w: *std.Io.Writer, rows: []const Row, opts: Options) Error!void {
     const t = opts.theme;
@@ -221,7 +217,7 @@ pub fn draw(arena: Allocator, w: *std.Io.Writer, rows: []const Row, opts: Option
     if (rows.len == 0) {
         // A clean tree is an answer, not an empty result.
         try w.splatByteAll(' ', margin);
-        try paint(w, opts, t.dim, try i18n.allocPrint(arena, "nothing to review: {s} matches {s}", .{
+        try paint(w, opts.colour, t.dim, try i18n.allocPrint(arena, "nothing to review: {s} matches {s}", .{
             opts.target orelse i18n.t("the working tree"),
             opts.base,
         }));
@@ -242,7 +238,7 @@ pub fn draw(arena: Allocator, w: *std.Io.Writer, rows: []const Row, opts: Option
 
         if (r.header.len > 0) {
             try w.splatByteAll(' ', head);
-            try paint(w, opts, t.dim, try path_mod.elideFront(
+            try paint(w, opts.colour, t.dim, try path_mod.elideFront(
                 arena,
                 r.header,
                 (opts.cols orelse std.math.maxInt(u16)) -| head,
@@ -255,29 +251,29 @@ pub fn draw(arena: Allocator, w: *std.Io.Writer, rows: []const Row, opts: Option
         try w.splatByteAll(' ', margin);
         if (marked(opts)) {
             const mark = stageMark(r.stage, opts.glyphs);
-            try paint(w, opts, stageStyle(t, r.stage), mark);
+            try paint(w, opts.colour, stageStyle(t, r.stage), mark);
             try w.splatByteAll(' ', mark_col - wrap.columns(mark, metrics));
         }
-        try paint(w, opts, statusStyle(t, r.status, r.stage), letter(r.status, r.stage));
+        try paint(w, opts.colour, statusStyle(t, r.status, r.stage), letter(r.status, r.stage));
         try w.splatByteAll(' ', gap);
 
-        try paint(w, opts, t.dim, r.rail);
+        try paint(w, opts.colour, t.dim, r.rail);
         // From the front, the way `git diff --stat` shortens one: the name
         // at the end is the answer to "which file".
         const room = col.text -| wrap.columns(r.rail, metrics);
         const text = try path_mod.elideFront(arena, r.text, room, opts.glyphs.ellipsis, metrics);
-        try paint(w, opts, t.path, text);
+        try paint(w, opts.colour, t.path, text);
         try w.splatByteAll(' ', room - wrap.columns(text, metrics) + gap);
 
         var buf: [count_max]u8 = undefined;
         const added = addedCell(&buf, r);
         try w.splatByteAll(' ', col.added - wrap.columns(added, metrics));
-        try paint(w, opts, if (r.added == 0) t.dim else t.added_count, added);
+        try paint(w, opts.colour, if (r.added == 0) t.dim else t.added_count, added);
         try w.splatByteAll(' ', gap);
 
         const removed = removedCell(&buf, r, opts.glyphs);
         try w.splatByteAll(' ', col.removed - wrap.columns(removed, metrics));
-        try paint(w, opts, if (r.removed == 0) t.dim else t.removed_count, removed);
+        try paint(w, opts.colour, if (r.removed == 0) t.dim else t.removed_count, removed);
 
         // A pane too narrow for the shares has had their widths cleared.
         if (r.split != null and splitOf(col, opts.glyphs) > 0) {
@@ -296,7 +292,7 @@ pub fn draw(arena: Allocator, w: *std.Io.Writer, rows: []const Row, opts: Option
             const age = ageCell(&when, r, opts.now);
             if (age.len > 0) {
                 try w.splatByteAll(' ', gap);
-                try paint(w, opts, t.dim, age);
+                try paint(w, opts.colour, t.dim, age);
             }
         }
         try w.writeByte('\n');
@@ -306,7 +302,7 @@ pub fn draw(arena: Allocator, w: *std.Io.Writer, rows: []const Row, opts: Option
     // Indented to the path column: a line at the left edge reads as a new
     // section rather than as the sum of the one above it.
     try w.splatByteAll(' ', head);
-    try paint(w, opts, t.text, try i18n.allocPrint(arena, "{d} file{s}", .{
+    try paint(w, opts.colour, t.text, try i18n.allocPrint(arena, "{d} file{s}", .{
         rows.len,
         // The plural as an argument, the way the rest of the tool asks.
         if (rows.len == 1) "" else "s",
@@ -314,14 +310,14 @@ pub fn draw(arena: Allocator, w: *std.Io.Writer, rows: []const Row, opts: Option
     // Signed even at zero, where a row prints a bare `0`: a row has columns
     // to say which side a number is on, this line has only itself.
     try w.splatByteAll(' ', gap);
-    try paint(w, opts, t.added_count, try std.fmt.allocPrint(arena, "+{d}", .{total_added}));
+    try paint(w, opts.colour, t.added_count, try std.fmt.allocPrint(arena, "+{d}", .{total_added}));
     try w.splatByteAll(' ', gap);
-    try paint(w, opts, t.removed_count, try std.fmt.allocPrint(arena, "{s}{d}", .{
+    try paint(w, opts.colour, t.removed_count, try std.fmt.allocPrint(arena, "{s}{d}", .{
         opts.glyphs.del,
         total_removed,
     }));
     try w.splatByteAll(' ', gap);
-    try paint(w, opts, t.dim, try scope(arena, opts));
+    try paint(w, opts.colour, t.dim, try scope(arena, opts));
     try w.writeByte('\n');
 
     try key(arena, w, rows, opts);
@@ -345,7 +341,7 @@ fn heading(arena: Allocator, w: *std.Io.Writer, opts: Options, col: Widths, head
         const slack = width - wrap.columns(text, metrics);
         // Counts are right-aligned, so their name is too.
         try w.splatByteAll(' ', pad + if (i == 1) slack else 0);
-        try paint(w, opts, opts.theme.dim, text);
+        try paint(w, opts.colour, opts.theme.dim, text);
         pad = gap + if (i == 1) 0 else slack;
     };
     try w.writeByte('\n');
@@ -417,11 +413,11 @@ fn key(arena: Allocator, w: *std.Io.Writer, rows: []const Row, opts: Options) Er
             at += width;
         }
 
-        try paint(w, opts, stageStyle(t, st), mark);
+        try paint(w, opts.colour, stageStyle(t, st), mark);
         try w.writeByte(' ');
-        try paint(w, opts, t.dim, word(st));
-        try paint(w, opts, t.added_count, added);
-        try paint(w, opts, t.removed_count, removed);
+        try paint(w, opts.colour, t.dim, word(st));
+        try paint(w, opts.colour, t.added_count, added);
+        try paint(w, opts.colour, t.removed_count, removed);
     }
     try w.writeByte('\n');
 }
@@ -679,7 +675,7 @@ fn sideWidth(stage: git.Stage, w: [2]u16, g: Glyphs) u16 {
 /// One share of a partly staged row: the side's mark, then its two counts.
 fn side(w: *std.Io.Writer, opts: Options, stage: git.Stage, c: git.Counts, widths: [2]u16) !void {
     const t = opts.theme;
-    try paint(w, opts, stageStyle(t, stage), stageMark(stage, opts.glyphs));
+    try paint(w, opts.colour, stageStyle(t, stage), stageMark(stage, opts.glyphs));
     const cells = [_]struct { []const u8, u64, Style }{
         .{ "+", c.added, t.added_count },
         .{ opts.glyphs.del, c.removed, t.removed_count },
@@ -688,20 +684,13 @@ fn side(w: *std.Io.Writer, opts: Options, stage: git.Stage, c: git.Counts, width
         var buf: [count_max]u8 = undefined;
         const text = signed(&buf, cell[0], cell[1]);
         try w.splatByteAll(' ', 1 + width - wrap.columns(text, metrics));
-        try paint(w, opts, if (cell[1] == 0) t.dim else cell[2], text);
+        try paint(w, opts.colour, if (cell[1] == 0) t.dim else cell[2], text);
     }
 }
 
 fn ageCell(buf: []u8, r: Row, now: i64) []const u8 {
     const when = r.when orelse return "";
     return thread.ago(buf, now - when);
-}
-
-fn paint(w: *std.Io.Writer, opts: Options, style: Style, text: []const u8) std.Io.Writer.Error!void {
-    // An empty cell is padding, not a colour: without this a binary file's
-    // blank counts go out as escapes wrapped around nothing.
-    if (!opts.colour or text.len == 0) return w.writeAll(text);
-    return preview.styled(w, style, text);
 }
 
 const testing = std.testing;

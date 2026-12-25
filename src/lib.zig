@@ -24,6 +24,8 @@ pub const gitobj = @import("snapshot/gitobj.zig");
 pub const snapshot = @import("snapshot/snapshot.zig");
 pub const timeline = @import("snapshot/timeline.zig");
 pub const comments = @import("core/comments.zig");
+pub const journal = @import("core/journal.zig");
+pub const json = @import("core/json.zig");
 pub const review = @import("core/review.zig");
 pub const event = @import("core/event.zig");
 pub const binary = @import("core/binary.zig");
@@ -53,6 +55,8 @@ test {
     _ = snapshot;
     _ = timeline;
     _ = comments;
+    _ = journal;
+    _ = json;
     _ = review;
     _ = event;
     _ = binary;
