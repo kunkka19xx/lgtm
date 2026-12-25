@@ -204,7 +204,7 @@ fn storeComposed(app: *App, what: app_mod.ComposeFor, raw: []const u8) !u32 {
         // when the file moved underneath.
         .fresh => |at| blk: {
             const id = try app.comments.addFull(at.path, at.line, raw, notes.textOfNewLine(app, at.line), at.deleted, at.span);
-            recap.record(app, .{ .kind = .comment, .path = at.path, .line = at.line, .text = raw });
+            recap.record(app, .{ .kind = .comment, .id = id, .path = at.path, .line = at.line, .text = raw });
             break :blk id;
         },
         else => 0,

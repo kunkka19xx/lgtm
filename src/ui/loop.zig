@@ -513,6 +513,8 @@ fn deliver(
     how: App.Delivery,
     saved: *SavedTarget,
 ) !void {
+    const id = app.outgoing_id;
+    app.outgoing_id = 0;
     const text = outgoing.payload(app);
     if (text.len == 0) return;
 
@@ -537,7 +539,9 @@ fn deliver(
             // The clipboard first, always. Whatever happens to the picker, the
             // reader's text must not be the thing that goes missing.
             error.NoTarget => {
-                _ = br.copyText(cx, text) catch {};
+                if (br.copyText(cx, text)) |_| {
+                    if (how == .send) recap.record(app, .{ .kind = .copied, .id = id, .text = text });
+                } else |_| {}
                 if (offerPanes(app, br, cx, text)) {
                     app.notice.set("no {s} found - copied, and pick one below", .{i18n.word(br.unit())});
                     return;
@@ -567,12 +571,15 @@ fn deliver(
                 saved.set(pane);
             }
             app.notice.set("sent to {s}", .{pane});
-            recap.record(app, .{ .kind = .sent, .text = text });
+            recap.record(app, .{ .kind = .sent, .id = id, .text = text });
         },
-        .copied => |why| if (why) |reason| {
-            app.notice.set("{s}: copied to the clipboard instead", .{i18n.word(reason)});
-            if (how == .send) recap.record(app, .{ .kind = .copied, .text = text });
-        } else app.notice.set("copied to the clipboard", .{}),
+        .copied => |why| {
+            if (why) |reason|
+                app.notice.set("{s}: copied to the clipboard instead", .{i18n.word(reason)})
+            else
+                app.notice.set("copied to the clipboard", .{});
+            if (how == .send) recap.record(app, .{ .kind = .copied, .id = id, .text = text });
+        },
     }
 }
 

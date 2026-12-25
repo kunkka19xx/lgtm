@@ -325,6 +325,7 @@ pub fn sendOne(app: *App, n: *comments_mod.Comment) !void {
 
     app.outgoing.clearRetainingCapacity();
     try app.outgoing.appendSlice(app.gpa, line);
+    app.outgoing_id = n.id;
     app.want_send = .send;
 }
 

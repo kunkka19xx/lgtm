@@ -1204,14 +1204,15 @@ For coming back after lunch, or for starting a fresh agent that knows nothing
 about the last one: piped, it is plain text with nothing cut, so
 `lgtm recap > notes.txt` is something you can hand it.
 
-It shows the last session. A gap of four hours starts a new one. `↺ 1` is the
+It shows the last session. A gap of four hours starts a new one, and a pull
+request read within four hours of it counts as part of it. `↺ 1` is the
 agent putting a file back to how turn 1 left it.
 
 It knows what went through `lgtm` and nothing else. A prompt typed straight
 into the agent's own pane is not here, and a turn is whatever changed the
 working tree, so your own edits count as one too. Your half is kept in
-`.lgtm/journal.jsonl`, on this machine and out of git, and the oldest half of
-it is dropped once it passes 256 KB.
+`.lgtm/journal.jsonl`, on this machine and out of git. When `lgtm` starts and
+finds it past 256 KB, it keeps the newest 128 KB.
 
 ### Aliasing git to lgtm
 

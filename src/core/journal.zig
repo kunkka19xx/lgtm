@@ -36,6 +36,11 @@ pub const Event = struct {
     path: []const u8 = "",
     line: u32 = 0,
     turn: u32 = 0,
+    /// The comment written, or the one a message handed over.
+    id: u32 = 0,
+    /// The session it belongs to. Empty from a review that has none, such as a
+    /// pull request's.
+    session: []const u8 = "",
     /// The pull request being read, or zero for the working tree.
     pr: u32 = 0,
     text: []const u8 = "",
@@ -45,6 +50,11 @@ pub fn write(out: *std.ArrayList(u8), gpa: Allocator, e: Event) Allocator.Error!
     try out.print(gpa, "{{\"when\":{d},\"kind\":\"{t}\"", .{ @max(e.when_s, 0), e.kind });
     if (e.pr != 0) try out.print(gpa, ",\"pr\":{d}", .{e.pr});
     if (e.turn != 0) try out.print(gpa, ",\"turn\":{d}", .{e.turn});
+    if (e.id != 0) try out.print(gpa, ",\"id\":{d}", .{e.id});
+    if (e.session.len > 0) {
+        try out.appendSlice(gpa, ",\"session\":");
+        try json.quote(out, gpa, e.session);
+    }
     if (e.path.len > 0) {
         try out.print(gpa, ",\"line\":{d},\"path\":", .{e.line});
         try json.quote(out, gpa, e.path);
@@ -56,38 +66,62 @@ pub fn write(out: *std.ArrayList(u8), gpa: Allocator, e: Event) Allocator.Error!
     try out.appendSlice(gpa, "}\n");
 }
 
-/// Every event at or after `since_s`, oldest first. A line that will not parse
-/// is skipped: a torn write must not cost the reader the rest. A remark saved
-/// and sent with one key was written twice and reads back once, as the send.
-pub fn read(arena: Allocator, bytes: []const u8, since_s: i64) Allocator.Error![]Event {
+/// Which events a session's history takes in.
+pub const Scope = struct {
+    /// Empty takes everything.
+    session: []const u8 = "",
+    start_s: i64 = 0,
+    /// When the session was last known to be alive.
+    last_s: i64 = 0,
+    /// Quiet for this long, and what follows is another day's work.
+    gap_s: i64 = 0,
+};
+
+/// The events in `scope`, oldest first. A line that will not parse is skipped:
+/// a torn write must not cost the reader the rest. An event that hands over the
+/// one before it replaces it, so one thing said is one event.
+pub fn read(arena: Allocator, bytes: []const u8, scope: Scope) Allocator.Error![]Event {
     var out: std.ArrayList(Event) = .empty;
+    var alive_s = scope.last_s;
     var lines = std.mem.splitScalar(u8, bytes, '\n');
     while (lines.next()) |line| {
         if (!std.mem.endsWith(u8, line, "}")) continue;
         const kind = std.meta.stringToEnum(Kind, json.string(line, "\"kind\":") orelse continue) orelse continue;
-        const when = number(i64, line, "\"when\":");
-        if (when < since_s) continue;
+        const when = std.math.cast(i64, json.number(line, "\"when\":") orelse continue) orelse continue;
+        const session = json.string(line, "\"session\":") orelse "";
+        if (scope.session.len > 0) {
+            if (session.len > 0) {
+                if (!std.mem.eql(u8, session, scope.session)) continue;
+            } else if (when < scope.start_s or when -| alive_s >= scope.gap_s) continue;
+        }
+        alive_s = @max(alive_s, when);
+
         const e: Event = .{
             .kind = kind,
             .when_s = when,
             .path = try text(arena, line, "\"path\":"),
             .line = number(u32, line, "\"line\":"),
             .turn = number(u32, line, "\"turn\":"),
+            .id = number(u32, line, "\"id\":"),
+            .session = try arena.dupe(u8, session),
             .pr = number(u32, line, "\"pr\":"),
             .text = try text(arena, line, "\"text\":"),
         };
-        if (out.items.len > 0 and handedOver(out.getLast(), e)) _ = out.pop();
+        while (out.items.len > 0 and handedOver(out.getLast(), e)) _ = out.pop();
         try out.append(arena, e);
     }
     return out.items;
 }
 
-/// Whether `next` is the remark `e` on its way to the agent.
+/// Whether `next` is `e` on its way to the agent: a comment saved and sent with
+/// one key, or a copy that then found its pane.
 fn handedOver(e: Event, next: Event) bool {
-    if (e.kind != .comment or (next.kind != .sent and next.kind != .copied)) return false;
-    if (next.when_s - e.when_s > 2) return false;
-    const first = std.mem.sliceTo(e.text, '\n');
-    return first.len > 0 and std.mem.indexOf(u8, next.text, first) != null;
+    return switch (e.kind) {
+        .comment => (next.kind == .sent or next.kind == .copied) and
+            e.id != 0 and e.id == next.id and next.when_s - e.when_s <= 2,
+        .copied => next.kind == .sent and next.when_s - e.when_s <= 60 and std.mem.eql(u8, e.text, next.text),
+        else => false,
+    };
 }
 
 fn number(comptime T: type, line: []const u8, key: []const u8) T {
@@ -103,7 +137,7 @@ fn text(arena: Allocator, line: []const u8, key: []const u8) Allocator.Error![]c
 /// Null when it is not past it.
 pub fn trimmed(bytes: []const u8, max: usize) ?[]const u8 {
     if (bytes.len <= max) return null;
-    const from = bytes.len - max / 2;
+    const from = bytes.len - max / 2 - 1;
     const nl = std.mem.indexOfScalarPos(u8, bytes, from, '\n') orelse return "";
     return bytes[nl + 1 ..];
 }
@@ -116,15 +150,14 @@ test "an event reads back as it was written" {
     const arena = arena_state.allocator();
 
     const events = [_]Event{
-        .{ .kind = .comment, .when_s = 100, .path = "src/a \"b\".zig", .line = 47, .pr = 63, .text = "why?\n\t\"path\":\"x\" \\" },
+        .{ .kind = .comment, .when_s = 100, .path = "src/a \"b\".zig", .line = 47, .id = 5, .session = "100-ab", .pr = 63, .text = "why?\n\t\"path\":\"x\" \\" },
         .{ .kind = .sent, .when_s = 101, .text = "look at src/a.zig:47" },
         .{ .kind = .restored, .when_s = 102, .path = "src/a.zig", .turn = 3 },
     };
     var out: std.ArrayList(u8) = .empty;
     for (events) |e| try write(&out, arena, e);
 
-    try testing.expectEqualDeep(@as([]const Event, &events), try read(arena, out.items, 0));
-    try testing.expectEqual(@as(usize, 2), (try read(arena, out.items, 101)).len);
+    try testing.expectEqualDeep(@as([]const Event, &events), try read(arena, out.items, .{}));
 }
 
 test "a torn or foreign line costs only itself" {
@@ -135,25 +168,47 @@ test "a torn or foreign line costs only itself" {
         \\{"when":2,"kind":"sent","text":"tw
         \\{"when":3,"kind":"from the future"}
         \\not json
+        \\{"when":18446744073709551616,"kind":"sent","text":"no such time"}
         \\{"when":4,"kind":"sent","text":"four"}
         \\
-    , 0);
+    , .{});
     try testing.expectEqual(@as(usize, 2), got.len);
     try testing.expectEqualStrings("four", got[1].text);
 }
 
-test "a remark saved and sent in one key is one event" {
+test "one thing said is one event, and two things are two" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const got = try read(arena_state.allocator(),
-        \\{"when":10,"kind":"comment","line":9,"path":"a.zig","text":"never backs off\nat all"}
-        \\{"when":11,"kind":"sent","text":"a.zig:9 never backs off at all"}
-        \\{"when":20,"kind":"comment","line":3,"path":"a.zig","text":"why?"}
-        \\{"when":60,"kind":"sent","text":"why?"}
+        \\{"when":10,"kind":"comment","id":1,"line":9,"path":"a.zig","text":"never backs off"}
+        \\{"when":11,"kind":"copied","id":1,"text":"a.zig:9 never backs off"}
+        \\{"when":15,"kind":"sent","text":"a.zig:9 never backs off"}
+        \\{"when":20,"kind":"comment","id":2,"line":3,"path":"a.zig","text":"why?"}
+        \\{"when":21,"kind":"sent","text":"why? is the build slow"}
+        \\{"when":60,"kind":"sent","id":2,"text":"a.zig:3 why?"}
+        \\{"when":70,"kind":"copied","text":"go on"}
+        \\{"when":900,"kind":"sent","text":"go on"}
         \\
-    , 0);
-    try testing.expectEqual(@as(usize, 3), got.len);
-    try testing.expectEqual(Kind.sent, got[0].kind);
+    , .{});
+    try testing.expectEqual(@as(usize, 6), got.len);
+    for (got, [_]Kind{ .sent, .comment, .sent, .sent, .copied, .sent }) |e, kind| try testing.expectEqual(kind, e.kind);
+}
+
+test "a session keeps its own events, and a later day's review is not one" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const got = try read(arena_state.allocator(),
+        \\{"when":50,"kind":"sent","text":"before it began"}
+        \\{"when":100,"kind":"sent","session":"100-a","text":"in it"}
+        \\{"when":150,"kind":"sent","session":"90-b","text":"another pane's"}
+        \\{"when":240,"kind":"sent","pr":63,"text":"a pull request, soon after"}
+        \\{"when":330,"kind":"sent","pr":63,"text":"and still going"}
+        \\{"when":900,"kind":"sent","pr":63,"text":"days later"}
+        \\{"when":990,"kind":"sent","session":"100-a","text":"a long quiet session"}
+        \\
+    , .{ .session = "100-a", .start_s = 100, .last_s = 200, .gap_s = 100 });
+    try testing.expectEqual(@as(usize, 4), got.len);
+    for (got, [_]i64{ 100, 240, 330, 990 }) |e, when| try testing.expectEqual(when, e.when_s);
 }
 
 test "trimming keeps the newest whole lines" {

@@ -61,14 +61,15 @@ pub fn unquote(buf: []u8, text: []const u8) []const u8 {
     return buf[0..n];
 }
 
-/// The unsigned number after `key`.
+/// The unsigned number after `key`, or null when it does not fit.
 pub fn number(line: []const u8, key: []const u8) ?u64 {
     const at = std.mem.indexOf(u8, line, key) orelse return null;
     var i = at + key.len;
     var v: u64 = 0;
     var any = false;
     while (i < line.len and line[i] >= '0' and line[i] <= '9') : (i += 1) {
-        v = v * 10 + (line[i] - '0');
+        v = std.math.mul(u64, v, 10) catch return null;
+        v = std.math.add(u64, v, line[i] - '0') catch return null;
         any = true;
     }
     return if (any) v else null;
@@ -88,4 +89,6 @@ test "a string survives the trip, and cannot pose as a key" {
     try testing.expectEqualStrings(value, unquote(&buf, string(out.items, "\"text\":").?));
     try testing.expectEqual(@as(?u64, 47), number(out.items, "\"line\":"));
     try testing.expectEqual(@as(?u64, null), number(out.items, "\"span\":"));
+    try testing.expectEqual(@as(?u64, std.math.maxInt(u64)), number("18446744073709551615", ""));
+    try testing.expectEqual(@as(?u64, null), number("18446744073709551616", ""));
 }

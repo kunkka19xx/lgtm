@@ -90,13 +90,32 @@ pub fn writeStateFile(io: Io, path: []const u8, bytes: []const u8) WriteError!vo
     try Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
 }
 
-/// Adds to a file in `.lgtm/`, creating it. Locked, because two panes on one
-/// repository append to the same one.
-pub fn appendStateFile(io: Io, path: []const u8, bytes: []const u8) !void {
+/// Adds a line to a file in `.lgtm/`, creating it. Locked, because two panes on
+/// one repository append to the same one.
+pub fn appendStateLine(io: Io, path: []const u8, bytes: []const u8) !void {
     std.debug.assert(std.mem.startsWith(u8, path, state_dir ++ "/"));
 
     try ensureStateDir(io);
-    try append(io, path, bytes, .default_file);
+    try append(io, path, bytes, .default_file, .lines);
+}
+
+/// Cuts a file in `.lgtm/` that has passed `max` down to what `keep` returns,
+/// under the lock appends take, so nothing written meanwhile is lost.
+pub fn trimStateFile(io: Io, gpa: Allocator, path: []const u8, max: usize, keep: *const fn ([]const u8, usize) ?[]const u8) !void {
+    std.debug.assert(std.mem.startsWith(u8, path, state_dir ++ "/"));
+    try trim(io, gpa, path, max, keep);
+}
+
+fn trim(io: Io, gpa: Allocator, path: []const u8, max: usize, keep: *const fn ([]const u8, usize) ?[]const u8) !void {
+    const file = try Dir.cwd().openFile(io, path, .{ .mode = .read_write, .lock = .exclusive });
+    defer file.close(io);
+    const size = std.math.cast(usize, try file.length(io)) orelse return;
+    if (size <= max) return;
+    const bytes = try gpa.alloc(u8, size);
+    defer gpa.free(bytes);
+    const kept = keep(bytes[0..try file.readPositionalAll(io, bytes, 0)], max) orelse return;
+    try file.writePositionalAll(io, kept, 0);
+    try file.setLength(io, kept.len);
 }
 
 /// Readable by the owner only, parents created. Replaced rather than rewritten,
@@ -126,13 +145,23 @@ pub fn privateDir(io: Io, path: []const u8) !void {
 /// Appends to a file only its owner can read, creating it and its parents.
 pub fn appendSecretFile(io: Io, path: []const u8, bytes: []const u8) !void {
     if (std.fs.path.dirname(path)) |dir| try privateDir(io, dir);
-    try append(io, path, bytes, .fromMode(0o600));
+    try append(io, path, bytes, .fromMode(0o600), .raw);
 }
 
-fn append(io: Io, path: []const u8, bytes: []const u8, permissions: File.Permissions) !void {
-    const file = try Dir.cwd().createFile(io, path, .{ .truncate = false, .lock = .exclusive, .permissions = permissions });
+/// With `.lines`, a last line that a crash cut short is ended first, so it
+/// cannot swallow the one being added.
+fn append(io: Io, path: []const u8, bytes: []const u8, permissions: File.Permissions, tail: enum { raw, lines }) !void {
+    const file = try Dir.cwd().createFile(io, path, .{ .read = tail == .lines, .truncate = false, .lock = .exclusive, .permissions = permissions });
     defer file.close(io);
-    try file.writePositionalAll(io, bytes, try file.length(io));
+    var end = try file.length(io);
+    if (tail == .lines and end > 0) {
+        var last: [1]u8 = undefined;
+        if (try file.readPositionalAll(io, &last, end - 1) == 1 and last[0] != '\n') {
+            try file.writePositionalAll(io, "\n", end);
+            end += 1;
+        }
+    }
+    try file.writePositionalAll(io, bytes, end);
 }
 
 pub fn deleteFile(io: Io, path: []const u8) void {
@@ -314,6 +343,37 @@ test "state paths agree with the directory that ignores them" {
 
     try testing.expect(std.mem.startsWith(u8, bridge.target_path, state_dir ++ "/"));
     try testing.expect(std.mem.startsWith(u8, config.repo_path, state_dir ++ "/"));
+}
+
+test "a torn last line is ended before the next, and a trim keeps the newest" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/log", .{tmp.sub_path});
+
+    const expect = struct {
+        fn file(on: Io, at: []const u8, want: []const u8) !void {
+            const got = try readFile(on, testing.allocator, at, 1 << 10);
+            defer testing.allocator.free(got);
+            try testing.expectEqualStrings(want, got);
+        }
+    }.file;
+
+    try append(io, path, "one\n", .default_file, .lines);
+    try append(io, path, "to", .default_file, .raw);
+    try append(io, path, "three\n", .default_file, .lines);
+    try expect(io, path, "one\nto\nthree\n");
+
+    const journal = @import("../core/journal.zig");
+    try trim(io, gpa, path, 64, journal.trimmed);
+    try expect(io, path, "one\nto\nthree\n");
+    try trim(io, gpa, path, 12, journal.trimmed);
+    try expect(io, path, "three\n");
 }
 
 test "readFile returns file contents" {

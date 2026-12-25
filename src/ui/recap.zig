@@ -30,20 +30,16 @@ pub fn record(app: *App, event: journal.Event) void {
     var e = event;
     e.when_s = std.Io.Timestamp.now(app.io, .real).toSeconds();
     e.pr = app.pr.number;
+    if (app.snap) |*s| e.session = s.state.name();
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(app.gpa);
     journal.write(&out, app.gpa, e) catch return;
-    fs.appendStateFile(app.io, journal.path, out.items) catch {};
+    fs.appendStateLine(app.io, journal.path, out.items) catch {};
 }
 
 /// Drops the oldest half of a journal that has outgrown its limit.
 pub fn trim(gpa: Allocator, io: std.Io) void {
-    const meta = fs.statFile(io, journal.path) orelse return;
-    if (meta.size <= journal.max_bytes) return;
-    const bytes = fs.readFile(io, gpa, journal.path, 64 << 20) catch return;
-    defer gpa.free(bytes);
-    const kept = journal.trimmed(bytes, journal.max_bytes) orelse return;
-    fs.writeStateFile(io, journal.path, kept) catch {};
+    fs.trimStateFile(io, gpa, journal.path, journal.max_bytes, journal.trimmed) catch {};
 }
 
 pub const Options = struct {
@@ -84,15 +80,20 @@ pub fn run(gpa: Allocator, io: std.Io, w: *std.Io.Writer, opts_in: Options) Erro
     const turns: []const timeline.Turn = if (state.latest_turn == 0)
         &.{}
     else if (timeline.read(arena, io, state.name(), state.latest_turn, &.{})) |got| got.turns else |_| &.{};
-    const events = try history(arena, io, state.name());
+    const events = try history(arena, io, &state);
 
     try draw(arena, w, try merge(arena, turns, events), opts);
 }
 
-/// What the reader did in `session`, oldest first.
-pub fn history(arena: Allocator, io: std.Io, session: []const u8) Allocator.Error![]const journal.Event {
+/// What the reader did in this session, oldest first.
+pub fn history(arena: Allocator, io: std.Io, state: *const snapshot.State) Allocator.Error![]const journal.Event {
     const bytes = fs.readFile(io, arena, journal.path, 64 << 20) catch return &.{};
-    return journal.read(arena, bytes, startOf(session));
+    return journal.read(arena, bytes, .{
+        .session = state.name(),
+        .start_s = startOf(state.name()),
+        .last_s = @divFloor(state.last_ms, std.time.ms_per_s),
+        .gap_s = @divFloor(snapshot.session_gap_ms, std.time.ms_per_s),
+    });
 }
 
 /// A session id opens with the second it began.

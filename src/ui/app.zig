@@ -352,6 +352,8 @@ pub const App = struct {
     /// allocated and reused: it must outlive the frame arena, which is reset
     /// under it, and it is one short line.
     outgoing: std.ArrayList(u8) = .empty,
+    /// The comment `outgoing` hands over, or zero. Taken by the send.
+    outgoing_id: u32 = 0,
     /// Set by the bridge commands, for the same reason `want_editor` is: the
     /// loop owns the terminal the clipboard sequence goes to and the process
     /// the tmux send spawns.

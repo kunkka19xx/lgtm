@@ -181,7 +181,7 @@ pub fn fillTurnRows(app: *App) bool {
     defer app.gpa.free(read.turns);
 
     startRows(app);
-    const events = recap.history(app.pick_arena.allocator(), app.io, store.state.name()) catch &.{};
+    const events = recap.history(app.pick_arena.allocator(), app.io, &store.state) catch &.{};
     layTurns(app, read.turns, events, store.state.reviewed_turn, nowSeconds(app)) catch return false;
     return true;
 }
@@ -378,10 +378,11 @@ fn openEvent(app: *App, e: journal.Event, body: u16) !void {
     }
     // The line it was written on, in the tree it was written about.
     try showTurnNumber(app, null, body);
-    // The remark may have moved since, and the store knows where to.
+    // The remark may have moved since, and the store knows where to. The text is
+    // checked as well as the id, because each branch numbers its own.
     var line = @max(e.line, 1);
-    for (app.comments.items()) |n| {
-        if (e.kind == .comment and std.mem.eql(u8, n.path, e.path) and std.mem.eql(u8, n.body, e.text)) line = n.line;
+    if (app.comments.find(e.id)) |n| {
+        if (std.mem.eql(u8, n.path, e.path) and std.mem.eql(u8, n.body, e.text)) line = n.line;
     }
     try walks.showComment(app, e.path, line, body);
 }
@@ -1575,10 +1576,15 @@ test "a long session folds the reader's half into the one fold, and counts it" {
 test "opening a comment from the list lands where the comment is now" {
     var fx = try app_mod.Fixture.init(testing.allocator);
     defer fx.deinit();
-    _ = try fx.app.comments.add("b.zig", 3, "moved down");
-    try openEvent(&fx.app, .{ .kind = .comment, .path = "b.zig", .line = 1, .text = "moved down" }, 20);
+    const id = try fx.app.comments.add("b.zig", 3, "why?");
+    _ = try fx.app.comments.add("b.zig", 2, "why?");
+    try openEvent(&fx.app, .{ .kind = .comment, .id = id, .path = "b.zig", .line = 1, .text = "why?" }, 20);
     try testing.expectEqualStrings("b.zig", fx.app.current().?.path());
     try testing.expectEqual(@as(u32, 3), fx.app.cursorLine());
+
+    // A comment the store no longer has opens where it was written.
+    try openEvent(&fx.app, .{ .kind = .comment, .id = 99, .path = "b.zig", .line = 1, .text = "why?" }, 20);
+    try testing.expectEqual(@as(u32, 1), fx.app.cursorLine());
 
     try openEvent(&fx.app, .{ .kind = .sent, .text = "look again" }, 20);
     try testing.expectEqualStrings("sent: look again", fx.app.notice.text());
